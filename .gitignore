@@ -1,0 +1,5 @@
+.alma-snapshots
+node_modules
+data/
+dist/
+*.sqlite*
