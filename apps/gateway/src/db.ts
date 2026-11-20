@@ -1,0 +1,190 @@
+import { mkdirSync } from "node:fs";
+import { dirname } from "node:path";
+import Database from "better-sqlite3";
+
+export type Domain = "tech" | "finance";
+
+export interface ApprovalRecord {
+  outboxId: string;
+  domain: Domain;
+  taskId: string;
+  tool: string;
+  args: unknown;
+  summary: string;
+  status: string;
+  decidedBy: string | null;
+  decisionNote: string | null;
+  createdAt: number;
+  decidedAt: number | null;
+  card: unknown;
+}
+
+export interface ImMessage {
+  id: number;
+  channel: string;
+  kind: string;
+  toUser: string | null;
+  payload: unknown;
+  createdAt: number;
+}
+
+export type IdemClaim =
+  | { kind: "new" }
+  | { kind: "busy" }
+  | { kind: "conflict"; route: string }
+  | { kind: "replay"; statusCode: number; response: string };
+
+export class GatewayDb {
+  readonly db: Database.Database;
+
+  constructor(path: string) {
+    if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
+    this.db = new Database(path);
+    this.db.pragma("journal_mode = WAL");
+    this.db.pragma("synchronous = FULL");
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS idem (
+        request_id TEXT PRIMARY KEY,
+        route TEXT NOT NULL,
+        status_code INTEGER,          -- NULL while the request is in progress
+        response TEXT,
+        created_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS tasks (
+        task_id TEXT PRIMARY KEY, domain TEXT NOT NULL, template TEXT NOT NULL, title TEXT, created_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS approvals (
+        outbox_id TEXT PRIMARY KEY, domain TEXT NOT NULL, task_id TEXT NOT NULL, tool TEXT NOT NULL,
+        args TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '', status TEXT NOT NULL,
+        decided_by TEXT, decision_note TEXT, created_at INTEGER NOT NULL, decided_at INTEGER, card TEXT
+      );
+      CREATE INDEX IF NOT EXISTS approvals_status ON approvals(status, created_at);
+      CREATE TABLE IF NOT EXISTS im_outbox (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, kind TEXT NOT NULL, to_user TEXT,
+        payload TEXT NOT NULL, created_at INTEGER NOT NULL
+      );
+    `);
+  }
+
+  close() {
+    this.db.close();
+  }
+
+  // ---- idempotency ----
+
+  /**
+   * Atomically claim `requestId`. An in-progress row older than `staleMs` is assumed to belong to a
+   * crashed attempt and is taken over (the kernel dedupes on requestId anyway).
+   */
+  claim(requestId: string, route: string, now: number, staleMs: number): IdemClaim {
+    return this.db.transaction((): IdemClaim => {
+      const row = this.db.prepare("SELECT * FROM idem WHERE request_id=?").get(requestId) as any;
+      if (!row) {
+        this.db.prepare("INSERT INTO idem(request_id,route,status_code,response,created_at) VALUES (?,?,NULL,NULL,?)").run(requestId, route, now);
+        return { kind: "new" };
+      }
+      if (row.route !== route) return { kind: "conflict", route: row.route };
+      if (row.status_code != null) return { kind: "replay", statusCode: row.status_code, response: row.response };
+      if (now - row.created_at > staleMs) {
+        this.db.prepare("UPDATE idem SET created_at=? WHERE request_id=?").run(now, requestId);
+        return { kind: "new" };
+      }
+      return { kind: "busy" };
+    }).immediate();
+  }
+
+  complete(requestId: string, statusCode: number, response: string) {
+    this.db.prepare("UPDATE idem SET status_code=?, response=? WHERE request_id=?").run(statusCode, response, requestId);
+  }
+
+  release(requestId: string) {
+    this.db.prepare("DELETE FROM idem WHERE request_id=? AND status_code IS NULL").run(requestId);
+  }
+
+  // ---- tasks ----
+
+  recordTask(taskId: string, domain: Domain, template: string, title: string | null, now: number) {
+    this.db.prepare("INSERT OR IGNORE INTO tasks(task_id,domain,template,title,created_at) VALUES (?,?,?,?,?)").run(taskId, domain, template, title, now);
+  }
+
+  getTask(taskId: string) {
+    return this.db.prepare("SELECT * FROM tasks WHERE task_id=?").get(taskId) as
+      | { task_id: string; domain: Domain; template: string; title: string | null; created_at: number }
+      | undefined;
+  }
+
+  // ---- approvals ----
+
+  /** Returns true if the row was newly inserted. */
+  insertApproval(a: { outboxId: string; domain: Domain; taskId: string; tool: string; args: unknown; summary: string; card: unknown; createdAt: number }): boolean {
+    const r = this.db
+      .prepare(
+        `INSERT OR IGNORE INTO approvals(outbox_id,domain,task_id,tool,args,summary,status,created_at,card)
+         VALUES (?,?,?,?,?,?,'PENDING',?,?)`,
+      )
+      .run(a.outboxId, a.domain, a.taskId, a.tool, JSON.stringify(a.args ?? null), a.summary, a.createdAt, JSON.stringify(a.card));
+    return r.changes === 1;
+  }
+
+  getApproval(outboxId: string): ApprovalRecord | undefined {
+    const r = this.db.prepare("SELECT * FROM approvals WHERE outbox_id=?").get(outboxId);
+    return r ? toApproval(r) : undefined;
+  }
+
+  listApprovals(status?: string): ApprovalRecord[] {
+    const rows = status
+      ? this.db.prepare("SELECT * FROM approvals WHERE status=? ORDER BY created_at DESC, rowid DESC").all(status)
+      : this.db.prepare("SELECT * FROM approvals ORDER BY created_at DESC, rowid DESC").all();
+    return rows.map(toApproval);
+  }
+
+  countApprovals(status: string): number {
+    return (this.db.prepare("SELECT COUNT(*) n FROM approvals WHERE status=?").get(status) as { n: number }).n;
+  }
+
+  /** Records a decision on a still-PENDING row. Returns true if the row changed. */
+  decideApproval(outboxId: string, d: { status: string; by: string; note: string | null; at: number; card: unknown }): boolean {
+    return (
+      this.db
+        .prepare("UPDATE approvals SET status=?, decided_by=?, decision_note=?, decided_at=?, card=? WHERE outbox_id=? AND status='PENDING'")
+        .run(d.status, d.by, d.note, d.at, JSON.stringify(d.card), outboxId).changes === 1
+    );
+  }
+
+  // ---- IM outbox (mock outbound DingTalk/WeCom traffic) ----
+
+  pushIm(m: { channel: string; kind: string; toUser: string | null; payload: unknown; createdAt: number }): number {
+    return Number(
+      this.db.prepare("INSERT INTO im_outbox(channel,kind,to_user,payload,created_at) VALUES (?,?,?,?,?)").run(m.channel, m.kind, m.toUser, JSON.stringify(m.payload), m.createdAt)
+        .lastInsertRowid,
+    );
+  }
+
+  listIm(limit = 200): ImMessage[] {
+    return (this.db.prepare("SELECT * FROM im_outbox ORDER BY id DESC LIMIT ?").all(limit) as any[]).map((r) => ({
+      id: r.id,
+      channel: r.channel,
+      kind: r.kind,
+      toUser: r.to_user,
+      payload: JSON.parse(r.payload),
+      createdAt: r.created_at,
+    }));
+  }
+}
+
+function toApproval(r: any): ApprovalRecord {
+  return {
+    outboxId: r.outbox_id,
+    domain: r.domain,
+    taskId: r.task_id,
+    tool: r.tool,
+    args: JSON.parse(r.args),
+    summary: r.summary,
+    status: r.status,
+    decidedBy: r.decided_by,
+    decisionNote: r.decision_note,
+    createdAt: r.created_at,
+    decidedAt: r.decided_at,
+    card: r.card ? JSON.parse(r.card) : null,
+  };
+}

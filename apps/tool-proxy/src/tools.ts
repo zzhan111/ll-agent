@@ -16,6 +16,7 @@ export interface HandlerCtx {
 
 export interface TimerClient {
   set(t: { timerId: string; taskId: string; domain: string; delayMs: number; payload?: unknown }): Promise<unknown>;
+  cancel?(timerId: string): Promise<unknown>;
 }
 
 export interface ProxyTool {
@@ -61,6 +62,14 @@ export const TECH_TOOLS: ProxyTool[] = [
     },
   },
   {
+    // Read-only verification tool: what the agent uses after an INTERRUPTED write ("did it actually happen?").
+    name: "git_list_prs", domain: "tech", risk: "read", required: [],
+    handler: (a, c) => {
+      const prs = c.world.world().filter((e: any) => e.system === "git" && (!a.branch || e.payload.branch === a.branch));
+      return { prs: prs.map((e: any) => ({ number: e.payload.number, title: e.payload.title, branch: e.payload.branch, url: e.payload.url })) };
+    },
+  },
+  {
     name: "git_create_pr", domain: "tech", risk: "write", required: ["title", "branch", "diff"],
     handler: (a, c) => {
       c.vault.get("GIT_TOKEN"); // the proxy authenticates; the host never sees the token
@@ -90,6 +99,21 @@ export const FINANCE_TOOLS: ProxyTool[] = [
       const v = VENDORS[String(a.name)];
       need(v, "NOT_FOUND", `no such vendor: ${a.name}`, 404);
       return v;
+    },
+  },
+  {
+    name: "list_sent_messages", domain: "finance", risk: "read", required: [],
+    handler: (a, c) => {
+      const m = c.world.world().filter((e: any) => e.system === "dingtalk" && (!a.to || e.payload.to === a.to));
+      return { messages: m.map((e: any) => ({ message_id: `msg_${e.id}`, to: e.payload.to, text: e.payload.text })) };
+    },
+  },
+  {
+    name: "timer_cancel", domain: "finance", risk: "read", required: ["timer_id"],
+    handler: async (a, c) => {
+      need(c.timers?.cancel, "NO_TIMER_SERVICE", "timer service not configured", 503);
+      await c.timers!.cancel!(String(a.timer_id));
+      return { cancelled: a.timer_id };
     },
   },
   {

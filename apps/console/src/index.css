@@ -1,0 +1,15 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Inter", "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Microsoft YaHei", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "SFMono-Regular", "Menlo", "Noto Sans Mono CJK SC", monospace;
+}
+
+html, body, #root { height: 100%; }
+body {
+  @apply bg-zinc-100 text-zinc-900 antialiased dark:bg-zinc-950 dark:text-zinc-100;
+  font-size: 13px;
+}
+.scroll-thin { scrollbar-width: thin; scrollbar-color: rgb(161 161 170 / .5) transparent; }
+@keyframes pulse-ring { 0% { box-shadow: 0 0 0 0 rgb(245 158 11 / .5); } 70% { box-shadow: 0 0 0 6px rgb(245 158 11 / 0); } 100% { box-shadow: 0 0 0 0 rgb(245 158 11 / 0); } }
+.pulse-ring { animation: pulse-ring 1.8s ease-out infinite; }

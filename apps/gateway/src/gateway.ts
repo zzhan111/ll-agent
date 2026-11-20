@@ -1,0 +1,475 @@
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { Hono, type Context } from "hono";
+import { cors } from "hono/cors";
+import { approvalProof, type InboundEvent, type OutboxRow } from "@ll/durable-kernel";
+import {
+  normalizeDingTalkCardAction,
+  normalizeDingTalkMessage,
+  normalizeSentry,
+  normalizeWeComCardAction,
+  normalizeWeComMessage,
+  renderDingTalkApprovalCard,
+  type CardAction,
+  type Channel,
+  type InboundText,
+  type Normalised,
+} from "./adapters.js";
+import type { Domain, GatewayDb } from "./db.js";
+
+export interface GatewayConfig {
+  db: GatewayDb;
+  hosts: Record<Domain, { url: string }>;
+  fetch?: typeof fetch;
+  /** service <-> service bearer (hosts, timer-service) */
+  internalToken: string;
+  /** console -> gateway bearer for /api/* */
+  consoleToken: string;
+  /** HMAC key for approval proofs. Shared with the tool proxies only, never with the hosts. */
+  approvalSecret: string;
+  timerUrl: string;
+  proxyUrls: Record<Domain, string>;
+  /** tool-proxy admin token for /v1/_world */
+  adminToken: string;
+  clock?: () => number;
+  /** An idempotency row still in progress after this long is treated as a crashed attempt. Default 5 min. */
+  inflightTimeoutMs?: number;
+}
+
+export const DOMAINS: readonly Domain[] = ["tech", "finance"];
+export const isDomain = (d: unknown): d is Domain => d === "tech" || d === "finance";
+
+export const DEMO_SENTRY_TEXT = "TypeError: Cannot read properties of undefined (reading 'discount')";
+export const DEMO_FINANCE_TEXT = "闲鱼回收订单 PO-2026-0417，实付 1600 元，比采购单 1280 多出 320 元";
+
+const APPROVER_BY_DOMAIN: Record<Domain, string> = { tech: "sre-oncall", finance: "finance-approvers" };
+
+/** `<prefix>-<first 10 hex of sha256(requestId)>` */
+export function deriveTaskId(prefix: "sre" | "ap", requestId: string): string {
+  return `${prefix}-${createHash("sha256").update(requestId).digest("hex").slice(0, 10)}`;
+}
+
+/** Realistic Sentry issue-alert payload for the demo trigger. */
+export function demoSentryPayload() {
+  const eventId = randomBytes(16).toString("hex");
+  return {
+    action: "triggered",
+    data: {
+      event: {
+        event_id: eventId,
+        title: DEMO_SENTRY_TEXT,
+        level: "error",
+        culprit: "orderTotal(src/orders/service.ts)",
+        message: `${DEMO_SENTRY_TEXT}\n    at orderTotal (src/orders/service.ts:6:28)\n    at POST /orders/checkout (src/api/checkout.ts:41:19)`,
+        platform: "node",
+        environment: "production",
+        tags: [["service", "order-api"], ["environment", "production"], ["release", "order-api@3.14.2"]],
+      },
+      triggered_rule: "NPE spike on order-api",
+    },
+  };
+}
+
+/** Realistic DingTalk robot callback for the demo trigger. */
+export function demoDingTalkMessage(text = DEMO_FINANCE_TEXT) {
+  return {
+    msgId: `msg${randomBytes(12).toString("hex")}`,
+    conversationId: "cid-finance-ap-group",
+    conversationType: "2",
+    senderNick: "财务-王会计",
+    senderStaffId: "staff-0417",
+    chatbotUserId: "ll-ap-bot",
+    msgtype: "text",
+    text: { content: text },
+    createAt: Date.now(),
+  };
+}
+
+interface Result {
+  status: number;
+  body: any;
+}
+
+interface HostCreate {
+  template: "sre-guard" | "ap-reconciler";
+  title?: string;
+}
+
+export function createGatewayApp(cfg: GatewayConfig) {
+  const db = cfg.db;
+  const now = cfg.clock ?? Date.now;
+  const doFetch = cfg.fetch ?? fetch;
+  const staleMs = cfg.inflightTimeoutMs ?? 5 * 60_000;
+  const trim = (u: string) => u.replace(/\/+$/, "");
+  const internalHeaders = { "content-type": "application/json", authorization: `Bearer ${cfg.internalToken}` };
+
+  // ------------------------------------------------------------------ outbound HTTP
+
+  async function callJson(url: string, init: RequestInit = {}): Promise<Result> {
+    const r = await doFetch(url, init);
+    const text = await r.text();
+    let body: any = null;
+    if (text) {
+      try {
+        body = JSON.parse(text);
+      } catch {
+        body = { raw: text };
+      }
+    }
+    return { status: r.status, body };
+  }
+
+  const postHostEvent = (domain: Domain, taskId: string, ev: InboundEvent & { create?: HostCreate }) =>
+    callJson(`${trim(cfg.hosts[domain].url)}/tasks/${encodeURIComponent(taskId)}/events`, {
+      method: "POST",
+      headers: internalHeaders,
+      body: JSON.stringify(ev),
+    });
+
+  const hostFailure = (h: Result): Result => ({ status: 502, body: { ok: false, error: "HOST_ERROR", hostStatus: h.status, host: h.body } });
+
+  // ------------------------------------------------------------------ idempotency layer
+
+  /**
+   * First request stores its final response; a repeat replays it with `duplicate:true` (same status)
+   * without running `fn`; a concurrent repeat gets 409. If `fn` throws or yields a 5xx, the claim is
+   * released so a retry runs again (the kernel dedupes on requestId, so that is safe).
+   */
+  async function idempotent(route: string, requestId: string, fn: () => Promise<Result>): Promise<Result> {
+    const claim = db.claim(requestId, route, now(), staleMs);
+    if (claim.kind === "busy") return { status: 409, body: { ok: false, error: "REQUEST_IN_PROGRESS", requestId } };
+    if (claim.kind === "conflict")
+      return { status: 422, body: { ok: false, error: "REQUEST_ID_REUSED", message: `requestId already used on ${claim.route}`, requestId } };
+    if (claim.kind === "replay") {
+      let body: any;
+      try {
+        body = JSON.parse(claim.response);
+      } catch {
+        body = { raw: claim.response };
+      }
+      return { status: claim.statusCode, body: body && typeof body === "object" && !Array.isArray(body) ? { ...body, duplicate: true } : body };
+    }
+    let r: Result;
+    try {
+      r = await fn();
+    } catch (e) {
+      db.release(requestId);
+      return { status: 502, body: { ok: false, error: "HOST_UNREACHABLE", message: String((e as Error)?.message ?? e), requestId } };
+    }
+    if (r.status >= 500) db.release(requestId);
+    else db.complete(requestId, r.status, JSON.stringify(r.body));
+    return r;
+  }
+
+  /** requestId precedence: explicit (header / demo) > body.requestId > adapter-native id. */
+  const pickRequestId = (...c: unknown[]): string | null => {
+    for (const v of c) if (typeof v === "string" && v.trim()) return v.trim();
+    return null;
+  };
+  const missingRequestId: Result = { status: 400, body: { ok: false, error: "MISSING_REQUEST_ID", message: "x-request-id header, body requestId or a native message id is required" } };
+  const badInput = (n: Extract<Normalised<unknown>, { ok: false }>): Result =>
+    n.ignore ? { status: 200, body: { ok: true, ignored: true, reason: n.error } } : { status: 400, body: { ok: false, error: "BAD_REQUEST", message: n.error } };
+
+  // ------------------------------------------------------------------ shared flows
+
+  /** Deliver one event to a domain host (creating the task if `create` is given), behind the idempotency layer. */
+  function deliver(route: string, o: { requestId: string; domain: Domain; taskId: string; source: string; type: string; payload: unknown; create?: HostCreate }) {
+    return idempotent(route, o.requestId, async () => {
+      const h = await postHostEvent(o.domain, o.taskId, {
+        requestId: o.requestId,
+        source: o.source,
+        type: o.type,
+        payload: o.payload,
+        ...(o.create ? { create: o.create } : {}),
+      });
+      if (h.status >= 500) return hostFailure(h);
+      if (h.status < 300 && o.create) db.recordTask(o.taskId, o.domain, o.create.template, o.create.title ?? null, now());
+      const hb = h.body && typeof h.body === "object" ? h.body : {};
+      return {
+        status: h.status,
+        body: { ...hb, ok: hb.ok ?? h.status < 300, duplicate: !!hb.duplicate, requestId: o.requestId, domain: o.domain, taskId: o.taskId },
+      };
+    });
+  }
+
+  /** Sentry webhook -> tech task. Used by `/webhooks/sentry` and `/api/demo/sentry`. */
+  async function ingestSentry(body: any, explicitRequestId?: string | null): Promise<Result> {
+    const n = normalizeSentry(body);
+    if (!n.ok) return badInput(n);
+    const requestId = pickRequestId(explicitRequestId, body?.requestId, n.value.event_id);
+    if (!requestId) return missingRequestId;
+    const payload = { ...n.value, event_id: n.value.event_id ?? requestId };
+    return deliver("webhooks/sentry", {
+      requestId,
+      domain: "tech",
+      taskId: deriveTaskId("sre", requestId),
+      source: "webhook",
+      type: "webhook.sentry",
+      payload,
+      create: { template: "sre-guard", title: n.value.title },
+    });
+  }
+
+  /** IM text message -> finance task. Used by `/im/{dingtalk,wecom}/message` and `/api/demo/finance`. */
+  async function ingestImMessage(channel: Channel, body: any, explicitRequestId?: string | null): Promise<Result> {
+    const n: Normalised<InboundText> = channel === "dingtalk" ? normalizeDingTalkMessage(body) : normalizeWeComMessage(body);
+    if (!n.ok) return badInput(n);
+    const m = n.value;
+    const requestId = pickRequestId(explicitRequestId, body?.requestId, m.nativeId);
+    if (!requestId) return missingRequestId;
+    return deliver(`im/${channel}/message`, {
+      requestId,
+      domain: "finance",
+      taskId: deriveTaskId("ap", requestId),
+      source: channel,
+      type: "im.message",
+      payload: { sender: m.sender, text: m.text, conversationId: m.conversationId, msgId: m.msgId ?? requestId },
+      create: { template: "ap-reconciler", title: Array.from(m.text).slice(0, 30).join("") },
+    });
+  }
+
+  /** Shared decision flow for DingTalk / WeCom card callbacks and the console. */
+  async function decide(route: string, source: string, requestId: string, a: Omit<CardAction, "channel" | "nativeId">): Promise<Result> {
+    const row = db.getApproval(a.outboxId);
+    if (!row) return { status: 404, body: { ok: false, error: "OUTBOX_NOT_FOUND", outboxId: a.outboxId } };
+    const decision = a.action === "approve" ? "APPROVED" : "REJECTED";
+    return idempotent(route, requestId, async () => {
+      const payload: Record<string, unknown> = { outboxId: row.outboxId, decision, actor: a.actor };
+      if (a.note != null && a.note !== "") payload.note = a.note;
+      if (typeof a.resume === "boolean") payload.resume = a.resume;
+      if (decision === "APPROVED")
+        payload.proof = approvalProof(cfg.approvalSecret, { domain: row.domain, taskId: row.taskId, outboxId: row.outboxId, tool: row.tool, args: row.args });
+
+      const h = await postHostEvent(row.domain, row.taskId, { requestId, source, type: "outbox.decision", payload });
+      if (h.status >= 500) return hostFailure(h);
+      const hb = h.body && typeof h.body === "object" ? h.body : {};
+      const body = { ...hb, ok: hb.ok ?? h.status < 300, duplicate: !!hb.duplicate, requestId, domain: row.domain, taskId: row.taskId, outboxId: row.outboxId, decision };
+      if (h.status >= 400) return { status: h.status, body };
+      // e.g. OUTBOX_ALREADY_APPROVED: the kernel is authoritative, leave our row as is.
+      if (hb.ok === false) return { status: 409, body };
+
+      const card = renderDingTalkApprovalCard({ ...row, status: decision, decidedBy: a.actor, decisionNote: a.note ?? null });
+      if (db.decideApproval(row.outboxId, { status: decision, by: a.actor, note: a.note ?? null, at: now(), card })) {
+        db.pushIm({ channel: "dingtalk", kind: "card_update", toUser: APPROVER_BY_DOMAIN[row.domain], payload: card, createdAt: now() });
+      }
+      return { status: 200, body: { ...body, approval: db.getApproval(row.outboxId) } };
+    });
+  }
+
+  async function cardCallback(channel: Channel, body: any, headerRequestId: string | undefined): Promise<Result> {
+    const n = channel === "dingtalk" ? normalizeDingTalkCardAction(body) : normalizeWeComCardAction(body);
+    if (!n.ok) return badInput(n);
+    const requestId = pickRequestId(headerRequestId, body?.requestId, n.value.nativeId);
+    if (!requestId) return missingRequestId;
+    const { channel: _c, nativeId: _n, ...action } = n.value;
+    return decide(`im/${channel}/card-callback`, channel, requestId, action);
+  }
+
+  // ------------------------------------------------------------------ app
+
+  const app = new Hono();
+  const send = (c: Context, r: Result) => c.json(r.body, r.status as any);
+  const readJson = async (c: Context): Promise<any> => {
+    const text = await c.req.text();
+    if (!text.trim()) return {};
+    try {
+      return JSON.parse(text);
+    } catch {
+      return undefined;
+    }
+  };
+  const badJson: Result = { status: 400, body: { ok: false, error: "BAD_REQUEST", message: "body must be JSON" } };
+  const bearer = (c: Context) => (c.req.header("authorization") ?? "").replace(/^Bearer\s+/i, "");
+  const hdrId = (c: Context) => c.req.header("x-request-id");
+
+  app.get("/health", (c) => c.json({ ok: true, service: "gateway" }));
+
+  // ---- external (open in the MVP; signature verification hook goes here) ----
+
+  app.post("/webhooks/sentry", async (c) => {
+    const b = await readJson(c);
+    return send(c, b === undefined ? badJson : await ingestSentry(b, hdrId(c)));
+  });
+  for (const ch of ["dingtalk", "wecom"] as const) {
+    app.post(`/im/${ch}/message`, async (c) => {
+      const b = await readJson(c);
+      return send(c, b === undefined ? badJson : await ingestImMessage(ch, b, hdrId(c)));
+    });
+    app.post(`/im/${ch}/card-callback`, async (c) => {
+      const b = await readJson(c);
+      return send(c, b === undefined ? badJson : await cardCallback(ch, b, hdrId(c)));
+    });
+  }
+
+  // ---- internal (hosts, timer-service) ----
+
+  app.use("/internal/*", async (c, next) => {
+    if (bearer(c) !== cfg.internalToken) return c.json({ ok: false, error: "UNAUTHORIZED" }, 401);
+    return next();
+  });
+
+  app.post("/internal/approvals", async (c) => {
+    const b = await readJson(c);
+    if (b === undefined) return send(c, badJson);
+    const ob = b.outbox as OutboxRow | undefined;
+    if (!isDomain(b.domain) || !b.taskId || !ob?.id || !ob.tool)
+      return c.json({ ok: false, error: "BAD_REQUEST", message: "domain (tech|finance), taskId, outbox.id and outbox.tool required" }, 400);
+    const card = renderDingTalkApprovalCard({ outboxId: ob.id, domain: b.domain, taskId: b.taskId, tool: ob.tool, args: ob.args, summary: ob.summary ?? "" });
+    const t = now();
+    const inserted = db.insertApproval({ outboxId: ob.id, domain: b.domain, taskId: b.taskId, tool: ob.tool, args: ob.args, summary: ob.summary ?? "", card, createdAt: t });
+    if (inserted) db.pushIm({ channel: "dingtalk", kind: "approval_card", toUser: APPROVER_BY_DOMAIN[b.domain as Domain], payload: card, createdAt: t });
+    return c.json({ ok: true, cardRef: `card-${ob.id}`, duplicate: !inserted });
+  });
+
+  app.post("/internal/events", async (c) => {
+    const b = await readJson(c);
+    if (b === undefined) return send(c, badJson);
+    const requestId = pickRequestId(hdrId(c), b.requestId);
+    if (!requestId) return send(c, missingRequestId);
+    if (!isDomain(b.domain) || !b.taskId || !b.type) return c.json({ ok: false, error: "BAD_REQUEST", message: "domain (tech|finance), taskId and type required" }, 400);
+    return send(c, await deliver("internal/events", { requestId, domain: b.domain, taskId: String(b.taskId), source: b.source ?? "timer", type: String(b.type), payload: b.payload }));
+  });
+
+  // ---- console API ----
+
+  app.use(
+    "/api/*",
+    cors({ origin: "*", allowHeaders: ["Authorization", "Content-Type", "X-Request-Id"], allowMethods: ["GET", "POST", "OPTIONS"], maxAge: 600 }),
+  );
+  app.use("/api/*", async (c, next) => {
+    if (bearer(c) !== cfg.consoleToken) return c.json({ ok: false, error: "UNAUTHORIZED" }, 401);
+    return next();
+  });
+
+  /** Proxy a GET/POST to a sibling service; network failure -> 502. */
+  async function proxy(url: string, init: RequestInit): Promise<Result> {
+    try {
+      return await callJson(url, init);
+    } catch (e) {
+      return { status: 502, body: { ok: false, error: "UPSTREAM_UNREACHABLE", message: String((e as Error)?.message ?? e) } };
+    }
+  }
+
+  app.get("/api/overview", async (c) => {
+    const hostErrors: Partial<Record<Domain, string>> = {};
+    const perHost = await Promise.all(
+      DOMAINS.map(async (d) => {
+        try {
+          const r = await callJson(`${trim(cfg.hosts[d].url)}/tasks`, { headers: internalHeaders });
+          if (r.status >= 400) throw new Error(`HTTP ${r.status}`);
+          return ((r.body?.tasks ?? []) as any[]).map((t) => ({ ...t, domain: t.domain ?? d }));
+        } catch (e) {
+          hostErrors[d] = String((e as Error)?.message ?? e);
+          return [];
+        }
+      }),
+    );
+    const tasks = perHost.flat().sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
+    let clock: { now: number; offsetMs: number } | null = null;
+    try {
+      const r = await callJson(`${trim(cfg.timerUrl)}/clock`, { headers: internalHeaders });
+      if (r.status < 400 && typeof r.body?.now === "number") clock = { now: r.body.now, offsetMs: r.body.offsetMs ?? 0 };
+    } catch {
+      /* timer down: clock stays null */
+    }
+    return c.json({ tasks, approvals: { pending: db.countApprovals("PENDING") }, clock, hostErrors });
+  });
+
+  app.get("/api/tasks/:domain/:taskId", async (c) => {
+    const d = c.req.param("domain");
+    if (!isDomain(d)) return c.json({ ok: false, error: "UNKNOWN_DOMAIN" }, 404);
+    return send(c, await proxy(`${trim(cfg.hosts[d].url)}/tasks/${encodeURIComponent(c.req.param("taskId"))}`, { headers: internalHeaders }));
+  });
+
+  app.get("/api/approvals", (c) => {
+    const s = (c.req.query("status") ?? "PENDING").toUpperCase();
+    return c.json(db.listApprovals(s === "ALL" ? undefined : s));
+  });
+
+  app.post("/api/approvals/:outboxId/decision", async (c) => {
+    const b = await readJson(c);
+    if (b === undefined) return send(c, badJson);
+    if (b.action !== "approve" && b.action !== "reject") return c.json({ ok: false, error: "BAD_REQUEST", message: 'action must be "approve" or "reject"' }, 400);
+    if (b.resume !== undefined && typeof b.resume !== "boolean") return c.json({ ok: false, error: "BAD_REQUEST", message: "resume must be boolean" }, 400);
+    const requestId = pickRequestId(hdrId(c), b.requestId) ?? randomUUID();
+    return send(
+      c,
+      await decide("api/approvals/decision", "console", requestId, {
+        outboxId: c.req.param("outboxId"),
+        action: b.action,
+        actor: typeof b.actor === "string" && b.actor ? b.actor : "console",
+        ...(typeof b.note === "string" ? { note: b.note } : {}),
+        ...(typeof b.resume === "boolean" ? { resume: b.resume } : {}),
+      }),
+    );
+  });
+
+  /** Console-originated event to an existing task (no `create`). */
+  function consoleEvent(route: string, type: string, build: (b: any, d: Domain) => Result | { payload: unknown }) {
+    app.post(`/api/tasks/:domain/:taskId/${route}`, async (c) => {
+      const d = c.req.param("domain");
+      if (!isDomain(d)) return c.json({ ok: false, error: "UNKNOWN_DOMAIN" }, 404);
+      const b = await readJson(c);
+      if (b === undefined) return send(c, badJson);
+      const built = build(b, d);
+      if ("status" in built) return send(c, built);
+      const requestId = pickRequestId(hdrId(c), b.requestId) ?? randomUUID();
+      return send(c, await deliver(`api/${route}`, { requestId, domain: d, taskId: c.req.param("taskId"), source: "console", type, payload: built.payload }));
+    });
+  }
+  const bad = (message: string): Result => ({ status: 400, body: { ok: false, error: "BAD_REQUEST", message } });
+  const actorOf = (b: any) => (typeof b.actor === "string" && b.actor ? b.actor : "console");
+
+  consoleEvent("memory", "memory.set", (b) => {
+    if (typeof b.key !== "string" || !b.key) return bad("key required");
+    if (b.value === undefined) return bad("value required");
+    if (b.ns !== undefined && b.ns !== "memory" && b.ns !== "business") return bad('ns must be "memory" or "business"');
+    return { payload: { key: b.key, value: b.value, actor: actorOf(b), ...(b.ns ? { ns: b.ns } : {}) } };
+  });
+  consoleEvent("resume", "console.resume", (b) => ({ payload: { actor: actorOf(b), ...(typeof b.note === "string" && b.note ? { note: b.note } : {}) } }));
+  consoleEvent("vendor-reply", "vendor.reply", (b, d) => {
+    if (d !== "finance") return bad("vendor-reply is finance only");
+    if (typeof b.text !== "string" || !b.text.trim()) return bad("text required");
+    return { payload: { from: typeof b.from === "string" && b.from ? b.from : "vendor", text: b.text } };
+  });
+
+  app.get("/api/im-messages", (c) => c.json(db.listIm()));
+
+  app.get("/api/timers", (c) => {
+    const taskId = c.req.query("taskId");
+    const q = taskId ? `?taskId=${encodeURIComponent(taskId)}` : "";
+    return proxy(`${trim(cfg.timerUrl)}/timers${q}`, { headers: internalHeaders }).then((r) => send(c, r));
+  });
+  app.post("/api/clock/advance", async (c) => {
+    const b = await readJson(c);
+    if (b === undefined) return send(c, badJson);
+    if (!(Number(b.hours) > 0)) return send(c, bad("hours must be > 0"));
+    return send(c, await proxy(`${trim(cfg.timerUrl)}/admin/advance`, { method: "POST", headers: internalHeaders, body: JSON.stringify({ hours: Number(b.hours) }) }));
+  });
+  app.post("/api/clock/reset", async (c) =>
+    send(c, await proxy(`${trim(cfg.timerUrl)}/admin/clock/reset`, { method: "POST", headers: internalHeaders, body: "{}" })),
+  );
+
+  app.get("/api/world/:domain", async (c) => {
+    const d = c.req.param("domain");
+    if (!isDomain(d)) return c.json({ ok: false, error: "UNKNOWN_DOMAIN" }, 404);
+    return send(c, await proxy(`${trim(cfg.proxyUrls[d])}/v1/_world`, { headers: { authorization: `Bearer ${cfg.adminToken}` } }));
+  });
+
+  // ---- demo triggers: same code path as the external endpoints ----
+
+  app.post("/api/demo/sentry", async (c) => {
+    const b = await readJson(c);
+    if (b === undefined) return send(c, badJson);
+    const requestId = pickRequestId(hdrId(c), b.requestId) ?? randomUUID();
+    return send(c, await ingestSentry(demoSentryPayload(), requestId));
+  });
+  app.post("/api/demo/finance", async (c) => {
+    const b = await readJson(c);
+    if (b === undefined) return send(c, badJson);
+    const requestId = pickRequestId(hdrId(c), b.requestId) ?? randomUUID();
+    const text = typeof b.text === "string" && b.text.trim() ? b.text : DEMO_FINANCE_TEXT;
+    return send(c, await ingestImMessage("dingtalk", demoDingTalkMessage(text), requestId));
+  });
+
+  return app;
+}

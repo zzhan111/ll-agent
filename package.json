@@ -4,7 +4,13 @@
   "type": "module",
   "scripts": {
     "test": "pnpm -r test",
-    "typecheck": "pnpm -r typecheck"
+    "typecheck": "pnpm -r typecheck",
+    "dev:stack": "node scripts/dev-stack.mjs",
+    "dev:stack:ui": "node scripts/dev-stack.mjs --console",
+    "smoke": "node scripts/smoke.mjs",
+    "smoke:ui": "node scripts/ui-smoke.mjs"
   },
-  "engines": { "node": ">=20" }
+  "engines": {
+    "node": ">=20"
+  }
 }

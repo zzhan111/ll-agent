@@ -1,0 +1,449 @@
+import { verifyApprovalProof } from "@ll/durable-kernel";
+import { createHash } from "node:crypto";
+import { describe, expect, it } from "vitest";
+import { DEMO_FINANCE_TEXT, deriveTaskId } from "../src/index.js";
+import { setup, TOKENS, URLS } from "./fakes.js";
+
+const hash10 = (s: string) => createHash("sha256").update(s).digest("hex").slice(0, 10);
+const SENTRY = { event_id: "evt-1", title: "TypeError: Cannot read properties of undefined (reading 'discount')", service: "order-api", level: "error", culprit: "applyCoupon", message: "boom" };
+const DING = (msgId = "msg-1", content = "闲鱼回收订单 PO-2026-0417，实付 1600 元，比采购单 1280 多出 320 元，请核对") =>
+  ({ msgId, conversationId: "cid-1", senderNick: "王会计", senderStaffId: "s-1", msgtype: "text", text: { content } });
+const dingCard = (outboxId: string, params: Record<string, unknown>, callbackId = "cb-1") =>
+  ({ outTrackId: outboxId, userId: "manager-1", callbackId, content: JSON.stringify({ cardPrivateData: { params } }) });
+
+describe("task id derivation", () => {
+  it("sre-/ap- + first 10 hex of sha256(requestId)", () => {
+    expect(deriveTaskId("sre", "abc")).toBe(`sre-${hash10("abc")}`);
+    expect(deriveTaskId("ap", "abc")).toMatch(/^ap-[0-9a-f]{10}$/);
+  });
+});
+
+describe("idempotency", () => {
+  it("duplicate requestId replays the stored response (same status, duplicate:true) without re-calling the host", async () => {
+    const { post, hostEvents } = setup();
+    const r1 = await post("/webhooks/sentry", SENTRY);
+    expect(r1.status).toBe(200);
+    const b1 = await r1.json();
+    expect(b1).toMatchObject({ ok: true, duplicate: false, requestId: "evt-1", taskId: `sre-${hash10("evt-1")}`, domain: "tech" });
+    const r2 = await post("/webhooks/sentry", SENTRY);
+    expect(r2.status).toBe(200);
+    expect(await r2.json()).toEqual({ ...b1, duplicate: true });
+    expect(hostEvents()).toHaveLength(1);
+  });
+
+  it("x-request-id header beats body requestId beats native id", async () => {
+    const { post, hostEvents } = setup();
+    await post("/webhooks/sentry", { ...SENTRY, requestId: "body-id" }, { "x-request-id": "hdr-id" });
+    await post("/webhooks/sentry", { ...SENTRY, requestId: "body-id" });
+    expect(hostEvents().map((c) => c.body.requestId)).toEqual(["hdr-id", "body-id"]);
+    expect(hostEvents()[0]!.path).toBe(`/tasks/sre-${hash10("hdr-id")}/events`);
+  });
+
+  it("missing requestId -> 400 and the host is not called", async () => {
+    const { post, hostEvents } = setup();
+    const { event_id: _, ...noId } = SENTRY;
+    const r = await post("/webhooks/sentry", noId);
+    expect(r.status).toBe(400);
+    expect((await r.json()).error).toBe("MISSING_REQUEST_ID");
+    const { msgId: __, ...noMsgId } = DING();
+    expect((await post("/im/dingtalk/message", noMsgId)).status).toBe(400);
+    expect((await post("/im/wecom/card-callback", { EventKey: "approve:ob-1", FromUserName: "x" })).status).toBe(400);
+    expect(hostEvents()).toHaveLength(0);
+  });
+
+  it("host 5xx or network failure releases the claim so a retry goes through", async () => {
+    const { post, hosts, hostEvents } = setup();
+    hosts.tech.mode = "500";
+    const r1 = await post("/webhooks/sentry", SENTRY);
+    expect(r1.status).toBe(502);
+    expect((await r1.json()).error).toBe("HOST_ERROR");
+    hosts.tech.mode = "throw";
+    const r2 = await post("/webhooks/sentry", SENTRY);
+    expect(r2.status).toBe(502);
+    expect((await r2.json()).error).toBe("HOST_UNREACHABLE");
+    hosts.tech.mode = "ok";
+    const r3 = await post("/webhooks/sentry", SENTRY);
+    expect(r3.status).toBe(200);
+    expect((await r3.json()).duplicate).toBe(false);
+    expect(hostEvents()).toHaveLength(3);
+    expect((await (await post("/webhooks/sentry", SENTRY)).json()).duplicate).toBe(true);
+    expect(hostEvents()).toHaveLength(3);
+  });
+
+  it("concurrent in-progress duplicate -> 409", async () => {
+    const { post, hosts, hostEvents } = setup();
+    let release!: () => void;
+    hosts.tech.gate = new Promise<void>((r) => (release = r));
+    const first = post("/webhooks/sentry", SENTRY);
+    await new Promise((r) => setTimeout(r, 10));
+    const second = await post("/webhooks/sentry", SENTRY);
+    expect(second.status).toBe(409);
+    expect((await second.json()).error).toBe("REQUEST_IN_PROGRESS");
+    release();
+    expect((await first).status).toBe(200);
+    expect(hostEvents()).toHaveLength(1);
+  });
+
+  it("stale in-progress claim (crashed attempt) is taken over", async () => {
+    const { db, post, hostEvents } = setup({ inflightTimeoutMs: 5 });
+    db.claim("evt-1", "webhooks/sentry", 0, 5); // simulate crashed earlier attempt
+    expect((await post("/webhooks/sentry", SENTRY)).status).toBe(200);
+    expect(hostEvents()).toHaveLength(1);
+  });
+
+  it("same requestId on a different route -> 422", async () => {
+    const { post } = setup();
+    await post("/webhooks/sentry", SENTRY, { "x-request-id": "shared" });
+    const r = await post("/im/dingtalk/message", DING(), { "x-request-id": "shared" });
+    expect(r.status).toBe(422);
+  });
+});
+
+describe("routing", () => {
+  it("sentry -> tech host with create {sre-guard, title} and webhook.sentry payload", async () => {
+    const { post, hostEvents, db } = setup();
+    await post("/webhooks/sentry", SENTRY);
+    const [c] = hostEvents();
+    expect(c!.url).toBe(`${URLS.tech}/tasks/sre-${hash10("evt-1")}/events`);
+    expect(c!.headers.authorization).toBe(`Bearer ${TOKENS.internal}`);
+    expect(c!.body).toEqual({ requestId: "evt-1", source: "webhook", type: "webhook.sentry", payload: SENTRY, create: { template: "sre-guard", title: SENTRY.title } });
+    expect(db.getTask(`sre-${hash10("evt-1")}`)).toMatchObject({ domain: "tech", template: "sre-guard", title: SENTRY.title });
+  });
+
+  it("DingTalk message -> finance host, ap-<hash>, title = first 30 chars", async () => {
+    const { post, hostEvents } = setup();
+    const r = await post("/im/dingtalk/message", DING());
+    expect(r.status).toBe(200);
+    const [c] = hostEvents("finance");
+    const text = DING().text.content;
+    expect(c!.url).toBe(`${URLS.finance}/tasks/ap-${hash10("msg-1")}/events`);
+    expect(c!.body).toEqual({
+      requestId: "msg-1", source: "dingtalk", type: "im.message",
+      payload: { sender: "王会计", text, conversationId: "cid-1", msgId: "msg-1" },
+      create: { template: "ap-reconciler", title: Array.from(text).slice(0, 30).join("") },
+    });
+    expect(c!.body.create.title).toHaveLength(30);
+    expect(hostEvents("tech")).toHaveLength(0);
+  });
+
+  it("WeCom message -> finance host", async () => {
+    const { post, hostEvents } = setup();
+    await post("/im/wecom/message", { MsgId: "w-1", FromUserName: "zhangsan", Content: "短消息", MsgType: "text" });
+    const [c] = hostEvents("finance");
+    expect(c!.path).toBe(`/tasks/ap-${hash10("w-1")}/events`);
+    expect(c!.body).toMatchObject({ source: "wecom", type: "im.message", payload: { sender: "zhangsan", text: "短消息", conversationId: "zhangsan", msgId: "w-1" }, create: { template: "ap-reconciler", title: "短消息" } });
+  });
+
+  it("non-text IM messages are acknowledged and ignored; bad JSON -> 400", async () => {
+    const { post, app, hostEvents } = setup();
+    const r = await post("/im/dingtalk/message", { msgId: "p", msgtype: "picture" });
+    expect(r.status).toBe(200);
+    expect((await r.json()).ignored).toBe(true);
+    const bad = await app.request("/webhooks/sentry", { method: "POST", body: "{nope" });
+    expect(bad.status).toBe(400);
+    expect(hostEvents()).toHaveLength(0);
+  });
+});
+
+describe("/internal/approvals", () => {
+  it("requires the internal token", async () => {
+    const { post } = setup();
+    expect((await post("/internal/approvals", {})).status).toBe(401);
+    expect((await post("/internal/approvals", {}, { authorization: "Bearer wrong" })).status).toBe(401);
+  });
+  it("stores a PENDING row, renders a DingTalk card into im_outbox, is idempotent on outbox id", async () => {
+    const { pushApproval, db, api } = setup();
+    const r1 = await pushApproval();
+    expect(await r1.json()).toEqual({ ok: true, cardRef: "card-ob-1", duplicate: false });
+    const r2 = await pushApproval();
+    expect(await r2.json()).toEqual({ ok: true, cardRef: "card-ob-1", duplicate: true });
+    const a = db.getApproval("ob-1")!;
+    expect(a).toMatchObject({ domain: "finance", taskId: "ap-0123456789", tool: "send_vendor_email", status: "PENDING", summary: "向供应商发送差额核对邮件" });
+    const ims = db.listIm();
+    expect(ims).toHaveLength(1);
+    expect(ims[0]).toMatchObject({ channel: "dingtalk", kind: "approval_card", toUser: "finance-approvers" });
+    expect((ims[0]!.payload as any).outTrackId).toBe("ob-1");
+    const list = await (await api("/api/approvals?status=PENDING")).json();
+    expect(list).toHaveLength(1);
+    expect(list[0]).toMatchObject({ outboxId: "ob-1", status: "PENDING", decidedBy: null, card: { outTrackId: "ob-1" } });
+  });
+  it("validates the body", async () => {
+    const { internal } = setup();
+    expect((await internal("/internal/approvals", { domain: "hr", taskId: "t", outbox: { id: "o", tool: "x" } })).status).toBe(400);
+    expect((await internal("/internal/approvals", { domain: "tech", taskId: "t", outbox: {} })).status).toBe(400);
+  });
+});
+
+describe("decision flow", () => {
+  const ARGS = { to: "vendor@xianyu.example", subject: "PO-2026-0417 差额 320 元", amounts: [1600, 1280] };
+
+  it("DingTalk approve mints a proof bound to exactly the stored tool/args", async () => {
+    const { pushApproval, post, hostEvents, db } = setup();
+    await pushApproval({ args: ARGS });
+    const r = await post("/im/dingtalk/card-callback", dingCard("ob-1", { action: "approve" }));
+    expect(r.status).toBe(200);
+    const body = await r.json();
+    expect(body).toMatchObject({ ok: true, duplicate: false, requestId: "cb-1", outboxId: "ob-1", decision: "APPROVED", approval: { status: "APPROVED", decidedBy: "manager-1" } });
+    const [c] = hostEvents("finance");
+    expect(c!.path).toBe("/tasks/ap-0123456789/events");
+    expect(c!.body).toMatchObject({ requestId: "cb-1", source: "dingtalk", type: "outbox.decision", payload: { outboxId: "ob-1", decision: "APPROVED", actor: "manager-1" } });
+    expect(c!.body.create).toBeUndefined();
+    const proof = c!.body.payload.proof;
+    const base = { domain: "finance", taskId: "ap-0123456789", outboxId: "ob-1", tool: "send_vendor_email" };
+    expect(verifyApprovalProof(TOKENS.secret, proof, { ...base, args: ARGS })).toBe(true);
+    expect(verifyApprovalProof(TOKENS.secret, proof, { ...base, args: { ...ARGS, amounts: [1600, 1] } })).toBe(false);
+    expect(verifyApprovalProof(TOKENS.secret, proof, { ...base, tool: "pay_vendor", args: ARGS })).toBe(false);
+    expect(verifyApprovalProof("other-secret", proof, { ...base, args: ARGS })).toBe(false);
+    // card updated + IM card_update pushed
+    expect(db.getApproval("ob-1")!.card).toMatchObject({ cardData: { cardParamMap: { status: "APPROVED" } } });
+    expect(db.listIm()[0]).toMatchObject({ kind: "card_update" });
+  });
+
+  it("DingTalk reject carries note and resume:false, no proof", async () => {
+    const { pushApproval, post, hostEvents, db } = setup();
+    await pushApproval();
+    const r = await post("/im/dingtalk/card-callback", dingCard("ob-1", { action: "reject", note: "先电话确认差额", resume: false }));
+    expect(r.status).toBe(200);
+    const p = hostEvents()[0]!.body.payload;
+    expect(p).toEqual({ outboxId: "ob-1", decision: "REJECTED", actor: "manager-1", note: "先电话确认差额", resume: false });
+    expect("proof" in p).toBe(false);
+    expect(db.getApproval("ob-1")).toMatchObject({ status: "REJECTED", decisionNote: "先电话确认差额", decidedBy: "manager-1" });
+  });
+
+  it("WeCom approve/reject via EventKey, requestId = TaskId", async () => {
+    const { pushApproval, post, hostEvents } = setup();
+    await pushApproval({ domain: "tech", taskId: "sre-aaaaaaaaaa", outboxId: "ob-t", tool: "open_pr", args: { title: "fix" } });
+    await pushApproval({ outboxId: "ob-f" });
+    const r1 = await post("/im/wecom/card-callback", { EventKey: "approve:ob-t", FromUserName: "lisi", TaskId: "wt-1" });
+    expect(r1.status).toBe(200);
+    const [c1] = hostEvents("tech");
+    expect(c1!.body).toMatchObject({ requestId: "wt-1", source: "wecom", payload: { decision: "APPROVED", actor: "lisi" } });
+    expect(verifyApprovalProof(TOKENS.secret, c1!.body.payload.proof, { domain: "tech", taskId: "sre-aaaaaaaaaa", outboxId: "ob-t", tool: "open_pr", args: { title: "fix" } })).toBe(true);
+    await post("/im/wecom/card-callback", { EventKey: "reject:ob-f", FromUserName: "lisi", TaskId: "wt-2" });
+    const [c2] = hostEvents("finance");
+    expect(c2!.body.payload).toEqual({ outboxId: "ob-f", decision: "REJECTED", actor: "lisi" });
+  });
+
+  it("unknown outbox -> 404 and the host is not called", async () => {
+    const { post, api, hostEvents } = setup();
+    expect((await post("/im/dingtalk/card-callback", dingCard("nope", { action: "approve" }))).status).toBe(404);
+    expect((await post("/im/wecom/card-callback", { EventKey: "approve:nope", TaskId: "x" })).status).toBe(404);
+    expect((await api("/api/approvals/nope/decision", { action: "approve" })).status).toBe(404);
+    expect(hostEvents()).toHaveLength(0);
+  });
+
+  it("same callback replayed -> duplicate:true; a second, different decision -> 409 passthrough, row untouched", async () => {
+    const { pushApproval, post, api, hostEvents, db } = setup();
+    await pushApproval();
+    await post("/im/dingtalk/card-callback", dingCard("ob-1", { action: "approve" }, "cb-1"));
+    const dup = await post("/im/dingtalk/card-callback", dingCard("ob-1", { action: "approve" }, "cb-1"));
+    expect(dup.status).toBe(200);
+    expect((await dup.json()).duplicate).toBe(true);
+    expect(hostEvents()).toHaveLength(1);
+
+    const second = await api("/api/approvals/ob-1/decision", { action: "reject", note: "late", requestId: "con-1" });
+    expect(second.status).toBe(409);
+    expect(await second.json()).toMatchObject({ ok: false, error: "OUTBOX_ALREADY_APPROVED", outboxId: "ob-1" });
+    expect(hostEvents()).toHaveLength(2);
+    expect(db.getApproval("ob-1")).toMatchObject({ status: "APPROVED", decidedBy: "manager-1", decisionNote: null });
+    // the 409 is a final answer, replayed for the same requestId
+    const again = await api("/api/approvals/ob-1/decision", { action: "reject", requestId: "con-1" });
+    expect(again.status).toBe(409);
+    expect((await again.json()).duplicate).toBe(true);
+    expect(hostEvents()).toHaveLength(2);
+  });
+
+  it("console decision: actor/note/resume passthrough, source console, generated requestId", async () => {
+    const { pushApproval, api, hostEvents } = setup();
+    await pushApproval();
+    const r = await api("/api/approvals/ob-1/decision", { action: "reject", note: "改为先发询价", resume: false, actor: "ops@console" });
+    expect(r.status).toBe(200);
+    const c = hostEvents()[0]!;
+    expect(c.body.source).toBe("console");
+    expect(c.body.requestId).toMatch(/^[0-9a-f-]{36}$/);
+    expect(c.body.payload).toEqual({ outboxId: "ob-1", decision: "REJECTED", actor: "ops@console", note: "改为先发询价", resume: false });
+    expect((await api("/api/approvals/ob-1/decision", { action: "maybe" })).status).toBe(400);
+  });
+
+  it("host failure during decision leaves the row PENDING and allows retry", async () => {
+    const { pushApproval, post, hosts, db } = setup();
+    await pushApproval();
+    hosts.finance.mode = "throw";
+    expect((await post("/im/dingtalk/card-callback", dingCard("ob-1", { action: "approve" }))).status).toBe(502);
+    expect(db.getApproval("ob-1")!.status).toBe("PENDING");
+    hosts.finance.mode = "ok";
+    expect((await post("/im/dingtalk/card-callback", dingCard("ob-1", { action: "approve" }))).status).toBe(200);
+    expect(db.getApproval("ob-1")!.status).toBe("APPROVED");
+  });
+});
+
+describe("/internal/events", () => {
+  const FIRED = { requestId: "timer:tm1", source: "timer", type: "timer.fired", domain: "finance", taskId: "ap-0123456789", payload: { timerId: "tm1", scheduledFor: 1, firedAt: 2, payload: { kind: "vendor-followup" } } };
+  it("needs the internal token", async () => {
+    const { post, api } = setup();
+    expect((await post("/internal/events", FIRED)).status).toBe(401);
+    expect((await api("/internal/events", FIRED)).status).toBe(401); // console token is not enough
+  });
+  it("forwards to the right host (no create) and dedupes", async () => {
+    const { internal, hosts, hostEvents } = setup();
+    hosts.finance.tasks.set("ap-0123456789", { template: "ap-reconciler", events: [] });
+    const r = await internal("/internal/events", FIRED);
+    expect(r.status).toBe(200);
+    const [c] = hostEvents("finance");
+    expect(c!.path).toBe("/tasks/ap-0123456789/events");
+    expect(c!.body).toEqual({ requestId: "timer:tm1", source: "timer", type: "timer.fired", payload: FIRED.payload });
+    expect((await (await internal("/internal/events", FIRED)).json()).duplicate).toBe(true);
+    expect(hostEvents()).toHaveLength(1);
+  });
+  it("propagates host 404 (unknown task) and fails non-2xx on host down so the timer retries", async () => {
+    const { internal, hosts } = setup();
+    expect((await internal("/internal/events", FIRED)).status).toBe(404);
+    hosts.finance.mode = "throw";
+    expect((await internal("/internal/events", { ...FIRED, requestId: "timer:tm2" })).status).toBe(502);
+    expect((await internal("/internal/events", { ...FIRED, requestId: undefined })).status).toBe(400);
+    expect((await internal("/internal/events", { ...FIRED, domain: "hr" })).status).toBe(400);
+  });
+});
+
+describe("/api auth + CORS", () => {
+  it("401 without / with wrong console token", async () => {
+    const { app } = setup();
+    expect((await app.request("/api/overview")).status).toBe(401);
+    expect((await app.request("/api/overview", { headers: { authorization: `Bearer ${TOKENS.internal}` } })).status).toBe(401);
+    const r = await app.request("/api/overview", { headers: { origin: "http://localhost:5173" } });
+    expect(r.headers.get("access-control-allow-origin")).toBe("*");
+  });
+  it("answers the OPTIONS preflight without auth", async () => {
+    const { app } = setup();
+    const r = await app.request("/api/approvals/ob-1/decision", {
+      method: "OPTIONS",
+      headers: { origin: "http://localhost:5173", "access-control-request-method": "POST", "access-control-request-headers": "authorization,content-type" },
+    });
+    expect(r.status).toBe(204);
+    expect(r.headers.get("access-control-allow-origin")).toBe("*");
+    const allowed = (r.headers.get("access-control-allow-headers") ?? "").toLowerCase();
+    expect(allowed).toContain("authorization");
+    expect(allowed).toContain("content-type");
+  });
+});
+
+describe("console API", () => {
+  it("overview aggregates both hosts, pending approvals and the virtual clock", async () => {
+    const { api, post, pushApproval } = setup();
+    await post("/webhooks/sentry", SENTRY);
+    await post("/im/dingtalk/message", DING());
+    await pushApproval({ taskId: `ap-${hash10("msg-1")}` });
+    const o = await (await api("/api/overview")).json();
+    expect(o.tasks.map((t: any) => t.domain).sort()).toEqual(["finance", "tech"]);
+    expect(o.approvals).toEqual({ pending: 1 });
+    expect(o.clock).toEqual({ now: 1_700_000_000_000, offsetMs: 3_600_000 });
+    expect(o.hostErrors).toEqual({});
+  });
+  it("overview tolerates a down host and a down timer", async () => {
+    const { api, post, hosts, timer } = setup();
+    await post("/webhooks/sentry", SENTRY);
+    hosts.finance.mode = "throw";
+    timer.down = true;
+    const r = await api("/api/overview");
+    expect(r.status).toBe(200);
+    const o = await r.json();
+    expect(o.tasks).toHaveLength(1);
+    expect(o.tasks[0].domain).toBe("tech");
+    expect(Object.keys(o.hostErrors)).toEqual(["finance"]);
+    expect(o.clock).toBeNull();
+  });
+  it("task snapshot passthrough (incl. 404, unknown domain)", async () => {
+    const { api, post, calls } = setup();
+    await post("/webhooks/sentry", SENTRY);
+    const id = `sre-${hash10("evt-1")}`;
+    const r = await api(`/api/tasks/tech/${id}`);
+    expect(r.status).toBe(200);
+    expect((await r.json()).meta.taskId).toBe(id);
+    expect(calls.at(-1)!.headers.authorization).toBe(`Bearer ${TOKENS.internal}`);
+    expect((await api("/api/tasks/finance/missing")).status).toBe(404);
+    expect((await api("/api/tasks/hr/x")).status).toBe(404);
+  });
+  it("memory / resume / vendor-reply become console events on existing tasks", async () => {
+    const { api, hosts, hostEvents } = setup();
+    hosts.finance.tasks.set("ap-1", { template: "ap-reconciler", events: [] });
+    expect((await api("/api/tasks/finance/ap-1/memory", { key: "vendor.policy", value: "差额>200 需电话确认", ns: "business", requestId: "m-1" })).status).toBe(200);
+    expect((await api("/api/tasks/finance/ap-1/resume", { note: "继续" }, { "x-request-id": "r-1" })).status).toBe(200);
+    expect((await api("/api/tasks/finance/ap-1/vendor-reply", { text: "同意退还 320 元", from: "闲鱼商家" })).status).toBe(200);
+    expect(hostEvents().map((c) => [c.body.type, c.body.source, c.body.payload, c.body.create])).toEqual([
+      ["memory.set", "console", { key: "vendor.policy", value: "差额>200 需电话确认", actor: "console", ns: "business" }, undefined],
+      ["console.resume", "console", { actor: "console", note: "继续" }, undefined],
+      ["vendor.reply", "console", { from: "闲鱼商家", text: "同意退还 320 元" }, undefined],
+    ]);
+    expect(hostEvents().slice(0, 2).map((c) => c.body.requestId)).toEqual(["m-1", "r-1"]);
+    expect((await api("/api/tasks/finance/ap-1/memory", { key: "vendor.policy", value: "x", requestId: "m-1" })).status).toBe(200);
+    expect(hostEvents()).toHaveLength(3); // replayed, not re-sent
+    expect((await api("/api/tasks/tech/sre-1/vendor-reply", { text: "x" })).status).toBe(400);
+    expect((await api("/api/tasks/finance/ap-1/memory", { value: 1 })).status).toBe(400);
+  });
+  it("im-messages newest first", async () => {
+    const { api, pushApproval, post } = setup();
+    await pushApproval();
+    await post("/im/dingtalk/card-callback", dingCard("ob-1", { action: "approve" }));
+    const ims = await (await api("/api/im-messages")).json();
+    expect(ims.map((m: any) => m.kind)).toEqual(["card_update", "approval_card"]);
+  });
+  it("approvals list: PENDING default, ALL", async () => {
+    const { api, pushApproval, post } = setup();
+    await pushApproval({ outboxId: "ob-1" });
+    await pushApproval({ outboxId: "ob-2" });
+    await post("/im/dingtalk/card-callback", dingCard("ob-1", { action: "reject" }));
+    expect((await (await api("/api/approvals")).json()).map((a: any) => a.outboxId)).toEqual(["ob-2"]);
+    expect((await (await api("/api/approvals?status=ALL")).json()).map((a: any) => a.outboxId).sort()).toEqual(["ob-1", "ob-2"]);
+  });
+  it("timers / clock / world proxies", async () => {
+    const { api, calls, timer } = setup();
+    const t = await (await api("/api/timers?taskId=ap-1")).json();
+    expect(t.timers[0].taskId).toBe("ap-1");
+    expect(calls.at(-1)!.headers.authorization).toBe(`Bearer ${TOKENS.internal}`);
+    expect((await (await api("/api/clock/advance", { hours: 48 })).json()).got).toEqual({ hours: 48 });
+    expect(calls.at(-1)!.path).toBe("/admin/advance");
+    expect((await api("/api/clock/advance", { hours: 0 })).status).toBe(400);
+    expect((await (await api("/api/clock/reset", {})).json()).offsetMs).toBe(0);
+    expect(calls.at(-1)!.path).toBe("/admin/clock/reset");
+    const w = await api("/api/world/finance");
+    expect(w.status).toBe(200);
+    expect((await w.json()).domain).toBe("finance");
+    expect(calls.at(-1)!.headers.authorization).toBe(`Bearer ${TOKENS.admin}`);
+    timer.down = true;
+    expect((await api("/api/timers")).status).toBe(502);
+  });
+});
+
+describe("demo triggers", () => {
+  it("/api/demo/sentry runs the external sentry path with a fresh or supplied requestId", async () => {
+    const { api, hostEvents } = setup();
+    const r = await api("/api/demo/sentry", {});
+    expect(r.status).toBe(200);
+    const c = hostEvents("tech")[0]!;
+    expect(c.body).toMatchObject({ source: "webhook", type: "webhook.sentry", create: { template: "sre-guard", title: "TypeError: Cannot read properties of undefined (reading 'discount')" } });
+    expect(c.body.payload).toMatchObject({ service: "order-api", level: "error", title: c.body.create.title });
+    expect(c.path).toBe(`/tasks/${deriveTaskId("sre", c.body.requestId)}/events`);
+
+    await api("/api/demo/sentry", { requestId: "demo-1" });
+    const dup = await (await api("/api/demo/sentry", { requestId: "demo-1" })).json();
+    expect(dup).toMatchObject({ duplicate: true, taskId: deriveTaskId("sre", "demo-1") });
+    expect(hostEvents("tech")).toHaveLength(2);
+    // same idempotency namespace as the real webhook
+    const ext = await (await api("/webhooks/sentry", SENTRY, { "x-request-id": "demo-1" })).json();
+    expect(ext.duplicate).toBe(true);
+  });
+  it("/api/demo/finance runs the DingTalk message path with default or custom text", async () => {
+    const { api, hostEvents } = setup();
+    await api("/api/demo/finance", { requestId: "fin-1" });
+    await api("/api/demo/finance", { text: "PO-9 多付 5 元" });
+    const [a, b] = hostEvents("finance");
+    expect(a!.path).toBe(`/tasks/ap-${hash10("fin-1")}/events`);
+    expect(a!.body).toMatchObject({ requestId: "fin-1", source: "dingtalk", type: "im.message", payload: { text: DEMO_FINANCE_TEXT }, create: { template: "ap-reconciler", title: Array.from(DEMO_FINANCE_TEXT).slice(0, 30).join("") } });
+    expect(b!.body.payload.text).toBe("PO-9 多付 5 元");
+    expect(b!.body.create.title).toBe("PO-9 多付 5 元");
+  });
+  it("demo triggers need the console token", async () => {
+    const { post } = setup();
+    expect((await post("/api/demo/finance", {})).status).toBe(401);
+  });
+});

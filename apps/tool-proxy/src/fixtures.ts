@@ -35,11 +35,12 @@ export const LOGS: Record<string, string[]> = {
 
 export interface PurchaseOrder {
   po_id: string; vendor: string; item: string; amount_cny: number; status: string; requester: string;
+  freight_policy?: string;
 }
 export const PURCHASE_ORDERS: Record<string, PurchaseOrder> = {
   "PO-2026-0417": {
     po_id: "PO-2026-0417", vendor: "闲鱼回收商·老周", item: "二手办公椅 x4", amount_cny: 1280,
-    status: "待核销", requester: "李敏",
+    status: "待核销", requester: "李敏", freight_policy: "运费实报实销（凭单据）",
   },
   "PO-2026-0398": {
     po_id: "PO-2026-0398", vendor: "晨光文具", item: "打印纸 x20 箱", amount_cny: 2400,

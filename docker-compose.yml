@@ -1,0 +1,122 @@
+# Physical isolation of the two domains:
+#  - tech and finance task data live in separate named volumes mounted ONLY into their own host
+#  - each host sits on its own network and can reach only its own proxy (+ the gateway)
+#  - hosts get no business secrets; APPROVAL_SECRET/ADMIN_TOKEN go to the gateway and the proxies only
+x-app: &app
+  build: .
+  restart: unless-stopped
+  working_dir: /app
+
+services:
+  timer:
+    <<: *app
+    working_dir: /app/apps/timer-service
+    command: pnpm exec tsx src/main.ts
+    environment: { PORT: 4110, TIMER_DB: /data/timer.sqlite, GATEWAY_URL: "http://gateway:4000", INTERNAL_TOKEN: "${INTERNAL_TOKEN:-dev-internal-token}" }
+    volumes: [timer-data:/data]
+    networks: [edge, finance]
+
+  proxy-tech:
+    <<: *app
+    working_dir: /app/apps/tool-proxy
+    command: pnpm exec tsx src/main.ts
+    environment:
+      PROXY_DOMAIN: tech
+      PORT: 4101
+      PROXY_DB: /data/proxy-tech.sqlite
+      PROXY_HOST_TOKEN: "${HOST_TOKEN_TECH:-dev-host-token-tech}"
+      APPROVAL_SECRET: "${APPROVAL_SECRET:-dev-approval-secret}"
+      ADMIN_TOKEN: "${ADMIN_TOKEN:-dev-admin-token}"
+    volumes: [proxy-tech-data:/data]
+    networks: [tech]
+
+  proxy-finance:
+    <<: *app
+    working_dir: /app/apps/tool-proxy
+    command: pnpm exec tsx src/main.ts
+    environment:
+      PROXY_DOMAIN: finance
+      PORT: 4102
+      PROXY_DB: /data/proxy-finance.sqlite
+      PROXY_HOST_TOKEN: "${HOST_TOKEN_FINANCE:-dev-host-token-finance}"
+      APPROVAL_SECRET: "${APPROVAL_SECRET:-dev-approval-secret}"
+      ADMIN_TOKEN: "${ADMIN_TOKEN:-dev-admin-token}"
+      TIMER_URL: "http://timer:4110"
+      INTERNAL_TOKEN: "${INTERNAL_TOKEN:-dev-internal-token}"
+    volumes: [proxy-finance-data:/data]
+    networks: [finance]
+
+  host-tech:
+    <<: *app
+    working_dir: /app/apps/domain-host
+    command: pnpm exec tsx src/main.ts
+    environment: &host-env
+      DOMAIN: tech
+      PORT: 4201
+      DATA_DIR: /data            # => /data/tech/<task>.sqlite
+      PROXY_URL: "http://proxy-tech:4101"
+      HOST_TOKEN: "${HOST_TOKEN_TECH:-dev-host-token-tech}"
+      GATEWAY_URL: "http://gateway:4000"
+      INTERNAL_TOKEN: "${INTERNAL_TOKEN:-dev-internal-token}"
+      LLM_MODE: "${LLM_MODE:-mock}"
+      LLM_BASE_URL: "${LLM_BASE_URL:-}"
+      LLM_API_KEY: "${LLM_API_KEY:-}"
+      LLM_MODEL: "${LLM_MODEL:-gpt-4o-mini}"
+    volumes: [tech-data:/data]
+    networks: [tech]
+
+  host-finance:
+    <<: *app
+    working_dir: /app/apps/domain-host
+    command: pnpm exec tsx src/main.ts
+    environment:
+      <<: *host-env
+      DOMAIN: finance
+      PORT: 4202
+      PROXY_URL: "http://proxy-finance:4102"
+      HOST_TOKEN: "${HOST_TOKEN_FINANCE:-dev-host-token-finance}"
+    volumes: [finance-data:/data]
+    networks: [finance]
+
+  gateway:
+    <<: *app
+    working_dir: /app/apps/gateway
+    command: pnpm exec tsx src/main.ts
+    environment:
+      PORT: 4000
+      GATEWAY_DB: /data/gateway.sqlite
+      INTERNAL_TOKEN: "${INTERNAL_TOKEN:-dev-internal-token}"
+      CONSOLE_TOKEN: "${CONSOLE_TOKEN:-dev-console-token}"
+      APPROVAL_SECRET: "${APPROVAL_SECRET:-dev-approval-secret}"
+      ADMIN_TOKEN: "${ADMIN_TOKEN:-dev-admin-token}"
+      HOST_TECH_URL: "http://host-tech:4201"
+      HOST_FINANCE_URL: "http://host-finance:4202"
+      TIMER_URL: "http://timer:4110"
+      PROXY_TECH_URL: "http://proxy-tech:4101"
+      PROXY_FINANCE_URL: "http://proxy-finance:4102"
+    ports: ["4000:4000"]
+    volumes: [gateway-data:/data]
+    networks: [edge, tech, finance]
+
+  console:
+    <<: *app
+    working_dir: /app/apps/console
+    command: sh -c "pnpm exec vite build && pnpm exec vite preview --host 0.0.0.0 --port 5173"
+    environment:
+      VITE_GATEWAY_URL: "http://localhost:4000"
+      VITE_CONSOLE_TOKEN: "${CONSOLE_TOKEN:-dev-console-token}"
+    ports: ["5173:5173"]
+    networks: [edge]
+
+networks:
+  edge: {}
+  tech: { internal: true }     # no route to the outside world or to the finance side
+  finance: { internal: true }
+
+volumes:
+  tech-data: {}
+  finance-data: {}
+  proxy-tech-data: {}
+  proxy-finance-data: {}
+  gateway-data: {}
+  timer-data: {}

@@ -27,6 +27,14 @@ const app = createProxyApp({
       if (!r.ok) throw new Error(`timer-service ${r.status}`);
       return r.json();
     },
+    async cancel(timerId) {
+      const r = await fetch(`${timerUrl}/timers/${encodeURIComponent(timerId)}`, {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${internalToken}` },
+      });
+      if (!r.ok && r.status !== 404) throw new Error(`timer-service ${r.status}`);
+      return r.json();
+    },
   },
 });
 serve({ fetch: app.fetch, port }, (i) => console.log(`[tool-proxy:${domain}] listening on :${i.port}`));

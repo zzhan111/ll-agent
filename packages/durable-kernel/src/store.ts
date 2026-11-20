@@ -284,3 +284,28 @@ export class TaskStore {
     return null;
   }
 }
+
+export interface TaskSummary {
+  taskId: string; domain: string; template: string; title: string | null;
+  status: TaskStatus; waitOn: WaitOn | null; pendingApprovals: number;
+  epoch: number; restartCount: number; createdAt: number; updatedAt: number;
+}
+
+/** Cheap read-only peek at a task file (used by list endpoints; never writes, never migrates). */
+export function readTaskSummary(path: string): TaskSummary {
+  const db = new Database(path, { readonly: true, fileMustExist: true });
+  try {
+    db.pragma("busy_timeout = 5000");
+    const m = Object.fromEntries((db.prepare("SELECT key,value FROM meta").all() as any[]).map((r) => [r.key, r.value]));
+    const t = db.prepare("SELECT * FROM task WHERE id=1").get() as any;
+    const title = db.prepare("SELECT value FROM app_state WHERE ns='business' AND key='title'").get() as any;
+    const pend = db.prepare("SELECT COUNT(*) n FROM outbox_records WHERE status='PENDING'").get() as any;
+    return {
+      taskId: m.task_id, domain: m.domain, template: m.template, title: title ? JSON.parse(title.value) : null,
+      status: t.status, waitOn: p(t.wait_on), pendingApprovals: pend.n, epoch: t.epoch,
+      restartCount: t.restart_count, createdAt: Number(m.created_at), updatedAt: t.updated_at,
+    };
+  } finally {
+    db.close();
+  }
+}
