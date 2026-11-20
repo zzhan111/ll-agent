@@ -1,0 +1,154 @@
+import { createHash } from "node:crypto";
+import { Hono } from "hono";
+import { canonicalJson, verifyApprovalProof } from "@ll/durable-kernel";
+import { FINANCE_FORBIDDEN_TAGS, TOOLS_BY_DOMAIN, type Domain, type ProxyTool, type TimerClient } from "./tools.js";
+import { ToolError, Vault } from "./vault.js";
+import { ProxyDb } from "./world.js";
+
+export interface Caller {
+  name: string;
+  /** Optional per-caller allowlist (RBAC). Omit = every tool of this proxy's domain. */
+  allow?: string[];
+}
+
+export interface ProxyConfig {
+  domain: Domain;
+  db: ProxyDb;
+  vault?: Vault;
+  /** bearer token -> caller */
+  callers: Record<string, Caller>;
+  /** Shared with the Gateway only. The agent host never has it. */
+  approvalSecret: string;
+  adminToken?: string;
+  timers?: TimerClient;
+  clock?: () => number;
+  /** An IN_FLIGHT record older than this is treated as a dead attempt and re-executed. */
+  inflightTimeoutMs?: number;
+  extraTools?: ProxyTool[];
+}
+
+const sha = (v: unknown) => createHash("sha256").update(canonicalJson(v)).digest("hex");
+
+export function createProxyApp(cfg: ProxyConfig) {
+  const now = cfg.clock ?? Date.now;
+  const vault = cfg.vault ?? Vault.mock(cfg.domain);
+  const inflightTimeout = cfg.inflightTimeoutMs ?? 30_000;
+  const tools = new Map<string, ProxyTool>();
+  for (const t of [...TOOLS_BY_DOMAIN[cfg.domain], ...(cfg.extraTools ?? [])]) {
+    if (t.domain !== cfg.domain) throw new Error(`tool ${t.name} belongs to ${t.domain}, not ${cfg.domain}`);
+    if (cfg.domain === "finance" && t.tags?.some((x) => FINANCE_FORBIDDEN_TAGS.includes(x)))
+      throw new Error(`finance proxy refuses tool ${t.name}: exec-like tags are forbidden`);
+    tools.set(t.name, t);
+  }
+
+  const app = new Hono();
+  const err = (c: any, status: number, code: string, message: string, extra: Record<string, string> = {}) =>
+    c.json({ ok: false, error: { code, message } }, status, extra);
+  const bearer = (c: any) => (c.req.header("authorization") ?? "").replace(/^Bearer\s+/i, "");
+
+  app.get("/health", (c) => c.json({ ok: true, domain: cfg.domain }));
+
+  app.post("/v1/tools/:name", async (c) => {
+    const name = c.req.param("name");
+    const caller = cfg.callers[bearer(c)];
+    const taskId = c.req.header("x-task-id") ?? "";
+    if (!caller) { cfg.db.log(now(), null, name, taskId, "UNAUTHENTICATED"); return err(c, 401, "UNAUTHENTICATED", "bad or missing token"); }
+
+    const tool = tools.get(name);
+    if (!tool) { cfg.db.log(now(), caller.name, name, taskId, "NOT_FOUND"); return err(c, 404, "UNKNOWN_TOOL", `no tool "${name}" in the ${cfg.domain} domain`); }
+    if (caller.allow && !caller.allow.includes(name)) {
+      cfg.db.log(now(), caller.name, name, taskId, "FORBIDDEN");
+      return err(c, 403, "FORBIDDEN", `caller ${caller.name} may not call ${name}`);
+    }
+    if (!taskId) return err(c, 400, "BAD_REQUEST", "X-Task-Id header required");
+
+    let body: any;
+    try { body = await c.req.json(); } catch { return err(c, 400, "BAD_REQUEST", "body must be JSON"); }
+    const args = body?.args ?? {};
+    for (const k of tool.required)
+      if (args[k] === undefined || args[k] === null || args[k] === "")
+        return err(c, 400, "BAD_ARGS", `missing required arg: ${k}`);
+
+    const key = c.req.header("idempotency-key") ?? null;
+
+    // Hard approval gate for write tools: requires a Gateway-signed proof bound to this exact call.
+    if (tool.risk === "write") {
+      const outboxId = c.req.header("x-outbox-id");
+      const proof = c.req.header("x-approval-proof");
+      if (!outboxId || !proof) {
+        cfg.db.log(now(), caller.name, name, taskId, "APPROVAL_REQUIRED");
+        return err(c, 403, "APPROVAL_REQUIRED", "write tools need a human-approval proof");
+      }
+      if (!verifyApprovalProof(cfg.approvalSecret, proof, { domain: cfg.domain, taskId, outboxId, tool: name, args })) {
+        cfg.db.log(now(), caller.name, name, taskId, "APPROVAL_INVALID");
+        return err(c, 403, "APPROVAL_INVALID", "approval proof does not match this call");
+      }
+    }
+
+    // Idempotency ledger
+    const argsHash = sha(args);
+    if (key) {
+      const t = now();
+      const verdict = cfg.db.db.transaction(() => {
+        const row = cfg.db.db.prepare("SELECT * FROM idem WHERE key=?").get(key) as any;
+        if (!row) {
+          cfg.db.db.prepare("INSERT INTO idem(key,tool,task_id,args_hash,status,started_at) VALUES (?,?,?,?, 'IN_FLIGHT', ?)").run(key, name, taskId, argsHash, t);
+          return { kind: "run" as const };
+        }
+        if (row.args_hash !== argsHash || row.tool !== name) return { kind: "mismatch" as const };
+        if (row.status !== "IN_FLIGHT") return { kind: "replay" as const, row };
+        if (t - row.started_at > inflightTimeout) {
+          // dead attempt; re-execute — downstream dedupes on the same key (world_effects.idem_key UNIQUE)
+          cfg.db.db.prepare("UPDATE idem SET started_at=? WHERE key=?").run(t, key);
+          return { kind: "run" as const };
+        }
+        return { kind: "busy" as const };
+      }).immediate();
+      if (verdict.kind === "mismatch") return err(c, 422, "IDEMPOTENCY_KEY_REUSED", "same Idempotency-Key used with a different request");
+      if (verdict.kind === "busy") return err(c, 409, "IN_FLIGHT", "a request with this key is still being processed", { "retry-after": "2" });
+      if (verdict.kind === "replay") {
+        cfg.db.log(now(), caller.name, name, taskId, "REPLAY");
+        return c.body(verdict.row.response, verdict.row.http_status, { "content-type": "application/json", "idempotent-replay": "true" });
+      }
+    }
+
+    let status = 200;
+    let payload: any;
+    try {
+      const result = await tool.handler(args, {
+        domain: cfg.domain, vault, world: cfg.db, now: now(), taskId, idempotencyKey: key, timers: cfg.timers,
+      });
+      payload = { ok: true, result };
+    } catch (e) {
+      if (e instanceof ToolError) {
+        status = e.status;
+        payload = { ok: false, error: { code: e.code, message: e.message } };
+      } else {
+        // Unexpected: outcome unknown. Do NOT cache; leave IN_FLIGHT so a retry re-checks after the timeout.
+        cfg.db.log(now(), caller.name, name, taskId, "CRASH", String((e as Error)?.message));
+        return err(c, 500, "INTERNAL", "tool failed unexpectedly");
+      }
+    }
+    let text = JSON.stringify(payload);
+    let outcome = status === 200 ? "OK" : "ERROR";
+    if (vault.values().some((s) => text.includes(s))) {
+      outcome = "SECRET_LEAK_BLOCKED";
+      status = 500;
+      text = JSON.stringify({ ok: false, error: { code: "SECRET_LEAK_BLOCKED", message: "response contained a vault secret" } });
+    }
+    if (key) {
+      cfg.db.db.prepare("UPDATE idem SET status=?, http_status=?, response=?, finished_at=? WHERE key=?")
+        .run(status === 200 ? "DONE" : "ERROR", status, text, now(), key);
+    }
+    cfg.db.log(now(), caller.name, name, taskId, outcome, key ? { key } : undefined);
+    return c.body(text, status as any, { "content-type": "application/json" });
+  });
+
+  // Console-only introspection of the mock outside world.
+  app.get("/v1/_world", (c) => {
+    if (!cfg.adminToken || bearer(c) !== cfg.adminToken) return err(c, 401, "UNAUTHENTICATED", "admin token required");
+    return c.json({ domain: cfg.domain, effects: cfg.db.world(), calls: cfg.db.callLog().slice(-100) });
+  });
+
+  return app;
+}

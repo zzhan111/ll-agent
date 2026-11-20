@@ -73,6 +73,7 @@ export interface OutboxRow {
   notifiedAt: number | null;
   decidedBy: string | null;
   decisionNote: string | null;
+  decisionProof: string | null;
   decidedAt: number | null;
   idempotencyKey: string;
   createdAt: number;

@@ -315,3 +315,33 @@ describe("tool registry", () => {
     expect(() => ToolRegistry.create([{ name: "x", execute: () => 1 }, { name: "x", execute: () => 1 }])).toThrow(/duplicate/);
   });
 });
+
+describe("approval proof", () => {
+  it("canonicalJson ignores key order; proof binds tool+args+outbox", async () => {
+    const { approvalProof, verifyApprovalProof, canonicalJson } = await import("../src/index.js");
+    expect(canonicalJson({ b: 1, a: [2, { d: 1, c: 2 }] })).toBe(canonicalJson({ a: [2, { c: 2, d: 1 }], b: 1 }));
+    const i = { domain: "tech", taskId: "t1", outboxId: "ob1", tool: "git_create_pr", args: { x: 1, y: 2 } };
+    const p = approvalProof("s3cret", i);
+    expect(verifyApprovalProof("s3cret", p, { ...i, args: { y: 2, x: 1 } })).toBe(true);
+    expect(verifyApprovalProof("s3cret", p, { ...i, args: { x: 1, y: 3 } })).toBe(false);
+    expect(verifyApprovalProof("s3cret", p, { ...i, outboxId: "ob2" })).toBe(false);
+    expect(verifyApprovalProof("other", p, i)).toBe(false);
+    expect(verifyApprovalProof("s3cret", undefined, i)).toBe(false);
+  });
+
+  it("requireProof: APPROVED without proof is refused; proof reaches the tool context", async () => {
+    const o = opts({ script: [[{ id: "w1", tool: "create_pr", args: {} }], "sleep"] as any });
+    const k0 = build(o, true); k0.close();
+    const ctxs: any[] = [];
+    const reg = ToolRegistry.create([{ name: "create_pr", execute: (_a, c) => { ctxs.push(c); return 1; } }]);
+    const k = Kernel.open(o.dataDir, "tech", "t1", { registry: reg, model: (k0 as any).o.model, requireProof: true });
+    await k.handle(ev("r1"));
+    const id = k.store.outbox()[0]!.id;
+    const bad = await k.handle(ev("d1", "outbox.decision", { outboxId: id, decision: "APPROVED" }));
+    expect(bad).toMatchObject({ ok: false, error: "MISSING_APPROVAL_PROOF" });
+    expect(k.store.getOutbox(id)!.status).toBe("PENDING");
+    await k.handle(ev("d2", "outbox.decision", { outboxId: id, decision: "APPROVED", proof: "PROOF" }));
+    expect(ctxs).toHaveLength(1);
+    expect(ctxs[0]).toMatchObject({ outboxId: id, approvalProof: "PROOF", idempotencyKey: "t1:w1" });
+  });
+});

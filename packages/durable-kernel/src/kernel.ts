@@ -16,6 +16,8 @@ export interface KernelOptions {
   restartLimit?: number;
   /** Safety valve for model<->tool loops within one run(). Default 50. */
   maxTurns?: number;
+  /** Host mode: refuse APPROVED decisions that carry no Gateway-signed proof. */
+  requireProof?: boolean;
   clock?: () => number;
   newId?: () => string;
 }
@@ -42,6 +44,7 @@ export class Kernel {
     this.o = {
       restartLimit: 2,
       maxTurns: 50,
+      requireProof: false,
       clock: Date.now,
       newId: randomUUID,
       // explicit `undefined` must not clobber defaults
@@ -134,13 +137,14 @@ export class Kernel {
 
   private applyDecision(ev: InboundEvent) {
     const s = this.store;
-    const { outboxId, decision, actor, note, resume } = ev.payload ?? {};
+    const { outboxId, decision, actor, note, resume, proof } = ev.payload ?? {};
     const ob = s.getOutbox(String(outboxId));
     if (!ob) return { ok: false, error: "OUTBOX_NOT_FOUND" };
     if (ob.status !== "PENDING") return { ok: false, error: `OUTBOX_ALREADY_${ob.status}` };
     if (decision !== "APPROVED" && decision !== "REJECTED") return { ok: false, error: "BAD_DECISION" };
 
-    s.setOutbox(ob.id, decision, { by: actor, note });
+    if (decision === "APPROVED" && this.o.requireProof && !proof) return { ok: false, error: "MISSING_APPROVAL_PROOF" };
+    s.setOutbox(ob.id, decision, { by: actor, note, proof });
     s.audit(actor ?? ev.source, `outbox.${decision.toLowerCase()}`, { outboxId: ob.id, note: note ?? null });
 
     if (decision === "APPROVED") {
@@ -245,9 +249,16 @@ export class Kernel {
   }
 
   private ctx(eff: EffectRow, attempt: number) {
+    const ob = this.store.outboxByCall(eff.callId);
     return {
       taskId: this.meta.taskId, domain: this.meta.domain, callId: eff.callId,
       idempotencyKey: eff.idempotencyKey, attempt,
+      setBusiness: (key: string, value: unknown) =>
+        this.store.tx(() => {
+          this.store.setState("business", key, value, `tool:${eff.tool}`);
+          this.store.audit(`tool:${eff.tool}`, "business.set", { key, callId: eff.callId });
+        }),
+      ...(ob && ob.status !== "PENDING" ? { outboxId: ob.id, approvalProof: ob.decisionProof ?? undefined } : {}),
     };
   }
 

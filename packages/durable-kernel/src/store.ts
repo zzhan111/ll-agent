@@ -171,7 +171,7 @@ export class TaskStore {
   private outboxRow(r: any): OutboxRow {
     return {
       id: r.id, callId: r.call_id, tool: r.tool, args: p(r.args), summary: r.summary, status: r.status,
-      cardRef: r.card_ref, notifiedAt: r.notified_at, decidedBy: r.decided_by, decisionNote: r.decision_note,
+      cardRef: r.card_ref, notifiedAt: r.notified_at, decidedBy: r.decided_by, decisionNote: r.decision_note, decisionProof: r.decision_proof,
       decidedAt: r.decided_at, idempotencyKey: r.idempotency_key, createdAt: r.created_at,
     };
   }
@@ -189,11 +189,11 @@ export class TaskStore {
       : this.db.prepare(`${this.outboxSelect} ORDER BY o.created_at, o.id`).all();
     return (rows as any[]).map((r) => this.outboxRow(r));
   }
-  setOutbox(id: string, status: OutboxStatus, decision?: { by?: string; note?: string }) {
+  setOutbox(id: string, status: OutboxStatus, decision?: { by?: string; note?: string; proof?: string }) {
     if (decision) {
       this.db
-        .prepare("UPDATE outbox_records SET status=?, decided_by=?, decision_note=?, decided_at=? WHERE id=?")
-        .run(status, decision.by ?? null, decision.note ?? null, this.clock(), id);
+        .prepare("UPDATE outbox_records SET status=?, decided_by=?, decision_note=?, decision_proof=?, decided_at=? WHERE id=?")
+        .run(status, decision.by ?? null, decision.note ?? null, decision.proof ?? null, this.clock(), id);
     } else {
       this.db.prepare("UPDATE outbox_records SET status=? WHERE id=?").run(status, id);
     }

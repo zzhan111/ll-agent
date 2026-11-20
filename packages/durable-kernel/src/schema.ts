@@ -52,6 +52,7 @@ CREATE TABLE IF NOT EXISTS outbox_records (
   notified_at INTEGER,
   decided_by TEXT,
   decision_note TEXT,
+  decision_proof TEXT,
   decided_at INTEGER,
   created_at INTEGER NOT NULL
 );

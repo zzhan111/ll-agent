@@ -7,6 +7,11 @@ export interface ToolContext {
   /** Pass to the Tool Proxy as `Idempotency-Key`. Stable across retries of the same call. */
   idempotencyKey: string;
   attempt: number;
+  /** Set only for approved write calls: forward to the Proxy as X-Approval-* headers. */
+  outboxId?: string;
+  approvalProof?: string;
+  /** Idempotent write into the task's `business` state (e.g. case status). Safe to replay. */
+  setBusiness(key: string, value: unknown): void;
 }
 
 export interface ToolDef<A = any, R = any> {
