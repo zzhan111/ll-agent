@@ -1,4 +1,4 @@
-import { approvalProof, canonicalJson } from "@ll/durable-kernel";
+import { approvalProof, canonicalJson, deriveDomainHostToken } from "@ll/durable-kernel";
 import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { createProxyApp, ProxyDb, ToolError, Vault, type Domain, type ProxyTool } from "../src/index.js";
@@ -23,10 +23,18 @@ function setup(domain: Domain, over: Partial<Parameters<typeof createProxyApp>[0
       headers: { "content-type": "application/json", authorization: `Bearer ${token}`, "x-task-id": "t1", ...h },
       body: JSON.stringify({ args }),
     });
-  const approved = (domainName: string, tool: string, args: any, outboxId = "ob1") => ({
-    "x-outbox-id": outboxId,
-    "x-approval-proof": approvalProof(SECRET, { domain: domainName, taskId: "t1", outboxId, tool, args }),
-  });
+  const approved = (domainName: string, tool: string, args: any, outboxId = "ob1", proofOpts?: { now?: number; ttlMs?: number; expiresAt?: number }) => {
+    const rawSha = args && typeof args === "object" ? (args as Record<string, unknown>).candidateSha : undefined;
+    const artifactHash = typeof rawSha === "string" && rawSha.length > 0 ? rawSha : undefined;
+    return {
+      "x-outbox-id": outboxId,
+      "x-approval-proof": approvalProof(
+        SECRET,
+        { domain: domainName, taskId: "t1", outboxId, tool, args, ...(artifactHash ? { artifactHash } : {}) },
+        { now: clock.now(), ...proofOpts },
+      ),
+    };
+  };
   return { app, db, call, approved, clock, timerCalls };
 }
 const PR = { title: "fix: guard coupon", branch: "fix/coupon", diff: "--- a\n+++ b" };
@@ -65,6 +73,28 @@ describe("domain isolation", () => {
     expect(() => setup("finance", { extraTools: [bad] })).toThrow(/forbidden/);
     const wrong: ProxyTool = { name: "x", domain: "tech", risk: "read", required: [], handler: () => 1 };
     expect(() => setup("finance", { extraTools: [wrong] })).toThrow(/belongs to tech/);
+  });
+  it("cross-domain host tokens are rejected (tech token -> finance proxy, finance token -> tech proxy)", async () => {
+    const techTok = deriveDomainHostToken("master-secret", "tech");
+    const finTok = deriveDomainHostToken("master-secret", "finance");
+    const tech = setup("tech", { callers: { [techTok]: { name: "host-tech" } } });
+    const fin = setup("finance", { callers: { [finTok]: { name: "host-finance" } } });
+
+    const r1 = await fin.call("get_purchase_order", { po_id: "PO-2026-0417" }, {}, techTok);
+    expect(r1.status).toBe(403);
+    expect((await r1.json()).error.code).toBe("DOMAIN_TOKEN_MISMATCH");
+    expect(fin.db.callLog().at(-1).outcome).toBe("DOMAIN_TOKEN_MISMATCH");
+
+    const r2 = await tech.call("repo_search", { query: "discount" }, {}, finTok);
+    expect(r2.status).toBe(403);
+    expect((await r2.json()).error.code).toBe("DOMAIN_TOKEN_MISMATCH");
+    expect(tech.db.callLog().at(-1).outcome).toBe("DOMAIN_TOKEN_MISMATCH");
+
+    // Distinct non-HKDF deployment tokens also cannot cross domains (401)
+    expect((await fin.call("get_purchase_order", { po_id: "PO-2026-0417" }, {}, "plain-tech-token")).status).toBe(401);
+    expect((await tech.call("repo_search", { query: "discount" }, {}, "plain-finance-token")).status).toBe(401);
+    expect(fin.db.world()).toHaveLength(0);
+    expect(tech.db.world()).toHaveLength(0);
   });
 });
 
@@ -110,6 +140,25 @@ describe("approval gate (write tools)", () => {
     expect(db.world()).toHaveLength(1);
     const finProof = approved("finance", "git_create_pr", PR);
     expect((await call("git_create_pr", PR, { "idempotency-key": "k2", ...finProof })).status).toBe(403);
+  });
+  it("expired approval proof -> 403 APPROVAL_EXPIRED; tampered candidateSha -> 403 APPROVAL_INVALID", async () => {
+    const { call, approved, clock, db } = setup("tech");
+    const shortLived = approved("tech", "git_create_pr", PR, "ob-exp", { ttlMs: 1_000 });
+    clock.advance(2_000);
+    const expRes = await call("git_create_pr", PR, { "idempotency-key": "k-exp", ...shortLived });
+    expect(expRes.status).toBe(403);
+    expect((await expRes.json()).error.code).toBe("APPROVAL_EXPIRED");
+    expect(db.callLog().at(-1).outcome).toBe("APPROVAL_EXPIRED");
+
+    const prWithSha = { ...PR, candidateSha: "sha-good" };
+    const shaHeaders = approved("tech", "git_create_pr", prWithSha, "ob-sha");
+    const tamperedProof = approvalProof(SECRET, {
+      domain: "tech", taskId: "t1", outboxId: "ob-sha", tool: "git_create_pr", args: prWithSha, artifactHash: "sha-other",
+    }, { now: clock.now() });
+    const badSha = await call("git_create_pr", prWithSha, { "idempotency-key": "k-sha", "x-outbox-id": shaHeaders["x-outbox-id"], "x-approval-proof": tamperedProof });
+    expect(badSha.status).toBe(403);
+    expect((await badSha.json()).error.code).toBe("APPROVAL_INVALID");
+    expect(db.world()).toHaveLength(0);
   });
   it("finance write tools are gated the same way", async () => {
     const { call, approved, db } = setup("finance");

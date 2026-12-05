@@ -1,7 +1,13 @@
 import { verifyApprovalProof } from "@ll/durable-kernel";
 import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { DEMO_FINANCE_TEXT, deriveTaskId } from "../src/index.js";
+import {
+  DEMO_FINANCE_TEXT,
+  deriveTaskId,
+  signDingTalkPayload,
+  signSentryPayload,
+  signWeComPayload,
+} from "../src/index.js";
 import { setup, TOKENS, URLS } from "./fakes.js";
 
 const hash10 = (s: string) => createHash("sha256").update(s).digest("hex").slice(0, 10);
@@ -135,13 +141,92 @@ describe("routing", () => {
   });
 
   it("non-text IM messages are acknowledged and ignored; bad JSON -> 400", async () => {
-    const { post, app, hostEvents } = setup();
+    const { post, app, clock, hostEvents } = setup();
     const r = await post("/im/dingtalk/message", { msgId: "p", msgtype: "picture" });
     expect(r.status).toBe(200);
     expect((await r.json()).ignored).toBe(true);
-    const bad = await app.request("/webhooks/sentry", { method: "POST", body: "{nope" });
+    const bad = await app.request("/webhooks/sentry", {
+      method: "POST",
+      headers: signSentryPayload(TOKENS.sentryWebhook, "{nope", Math.floor(clock.now() / 1000)),
+      body: "{nope",
+    });
     expect(bad.status).toBe(400);
     expect(hostEvents()).toHaveLength(0);
+  });
+});
+
+describe("external webhook & IM signature verification (U1)", () => {
+  it("fail-closed 401 when external webhook secrets are unconfigured", async () => {
+    const { app, clock, hostEvents } = setup({ externalSecrets: {} });
+    const rawSentry = JSON.stringify(SENTRY);
+    const r1 = await app.request("/webhooks/sentry", {
+      method: "POST",
+      headers: { "content-type": "application/json", ...signSentryPayload("any", rawSentry, Math.floor(clock.now() / 1000)) },
+      body: rawSentry,
+    });
+    expect(r1.status).toBe(401);
+    expect((await r1.json()).error).toBe("WEBHOOK_SECRET_NOT_CONFIGURED");
+    const r2 = await app.request("/im/dingtalk/message", { method: "POST", body: JSON.stringify(DING()) });
+    expect(r2.status).toBe(401);
+    const r3 = await app.request("/im/wecom/card-callback", { method: "POST", body: "{}" });
+    expect(r3.status).toBe(401);
+    expect(hostEvents()).toHaveLength(0);
+  });
+
+  it("Sentry raw-body HMAC: rejects missing, wrong, tampered-byte, and expired timestamps; accepts valid", async () => {
+    const { app, clock, hostEvents } = setup({ signatureMaxSkewMs: 60_000 });
+    const raw = JSON.stringify(SENTRY);
+    const tsSec = Math.floor(clock.now() / 1000);
+    expect((await app.request("/webhooks/sentry", { method: "POST", body: raw })).status).toBe(401);
+    expect((await app.request("/webhooks/sentry", { method: "POST", headers: { "sentry-hook-signature": "00".repeat(32) }, body: raw })).status).toBe(401);
+    // Tamper 1 byte in whitespace after signing
+    const sigHeaders = signSentryPayload(TOKENS.sentryWebhook, raw, tsSec);
+    expect((await app.request("/webhooks/sentry", { method: "POST", headers: sigHeaders, body: raw + " " })).status).toBe(401);
+    // Expired timestamp
+    const oldHeaders = signSentryPayload(TOKENS.sentryWebhook, raw, tsSec - 120);
+    expect((await app.request("/webhooks/sentry", { method: "POST", headers: oldHeaders, body: raw })).status).toBe(401);
+    expect(hostEvents()).toHaveLength(0);
+    // Valid
+    expect((await app.request("/webhooks/sentry", { method: "POST", headers: sigHeaders, body: raw })).status).toBe(200);
+    expect(hostEvents()).toHaveLength(1);
+  });
+
+  it("DingTalk message & card-callback HMAC: rejects missing, wrong, tampered, expired; accepts valid", async () => {
+    const { app, clock, pushApproval, hostEvents } = setup({ signatureMaxSkewMs: 60_000 });
+    await pushApproval();
+    const rawMsg = JSON.stringify(DING());
+    const ts = clock.now();
+    const msgHdrs = signDingTalkPayload(TOKENS.dingtalkCallback, rawMsg, ts);
+    expect((await app.request("/im/dingtalk/message", { method: "POST", body: rawMsg })).status).toBe(401);
+    expect((await app.request("/im/dingtalk/message", { method: "POST", headers: { ...msgHdrs, "x-dingtalk-signature": "bad==" }, body: rawMsg })).status).toBe(401);
+    expect((await app.request("/im/dingtalk/message", { method: "POST", headers: msgHdrs, body: rawMsg.replace("msg-1", "msg-2") })).status).toBe(401);
+    expect((await app.request("/im/dingtalk/message", { method: "POST", headers: signDingTalkPayload(TOKENS.dingtalkCallback, rawMsg, ts - 120_000), body: rawMsg })).status).toBe(401);
+    expect((await app.request("/im/dingtalk/message", { method: "POST", headers: msgHdrs, body: rawMsg })).status).toBe(200);
+
+    const rawCard = JSON.stringify(dingCard("ob-1", { action: "approve" }));
+    const cardHdrs = signDingTalkPayload(TOKENS.dingtalkCallback, rawCard, clock.now());
+    expect((await app.request("/im/dingtalk/card-callback", { method: "POST", body: rawCard })).status).toBe(401);
+    expect((await app.request("/im/dingtalk/card-callback", { method: "POST", headers: cardHdrs, body: rawCard })).status).toBe(200);
+    expect(hostEvents("finance")).toHaveLength(2);
+  });
+
+  it("WeCom message & card-callback HMAC: rejects missing, wrong, tampered, expired; accepts valid", async () => {
+    const { app, clock, pushApproval, hostEvents } = setup({ signatureMaxSkewMs: 60_000 });
+    await pushApproval();
+    const rawMsg = JSON.stringify({ MsgId: "w-1", FromUserName: "zhangsan", Content: "对账", MsgType: "text" });
+    const tsSec = Math.floor(clock.now() / 1000);
+    const msgHdrs = signWeComPayload(TOKENS.wecomCallback, rawMsg, tsSec, "n1");
+    expect((await app.request("/im/wecom/message", { method: "POST", body: rawMsg })).status).toBe(401);
+    expect((await app.request("/im/wecom/message", { method: "POST", headers: { ...msgHdrs, "x-wecom-signature": "ff".repeat(32) }, body: rawMsg })).status).toBe(401);
+    expect((await app.request("/im/wecom/message", { method: "POST", headers: msgHdrs, body: " " + rawMsg })).status).toBe(401);
+    expect((await app.request("/im/wecom/message", { method: "POST", headers: signWeComPayload(TOKENS.wecomCallback, rawMsg, tsSec - 120, "n2"), body: rawMsg })).status).toBe(401);
+    expect((await app.request("/im/wecom/message", { method: "POST", headers: msgHdrs, body: rawMsg })).status).toBe(200);
+
+    const rawCard = JSON.stringify({ EventKey: "approve:ob-1", FromUserName: "lisi", TaskId: "wt-9" });
+    const cardHdrs = signWeComPayload(TOKENS.wecomCallback, rawCard, Math.floor(clock.now() / 1000), "n3");
+    expect((await app.request("/im/wecom/card-callback", { method: "POST", body: rawCard })).status).toBe(401);
+    expect((await app.request("/im/wecom/card-callback", { method: "POST", headers: cardHdrs, body: rawCard })).status).toBe(200);
+    expect(hostEvents("finance")).toHaveLength(2);
   });
 });
 
@@ -274,6 +359,17 @@ describe("decision flow", () => {
     hosts.finance.mode = "ok";
     expect((await post("/im/dingtalk/card-callback", dingCard("ob-1", { action: "approve" }))).status).toBe(200);
     expect(db.getApproval("ob-1")!.status).toBe("APPROVED");
+  });
+
+  it("expired PENDING approval is marked EXPIRED (410) and mints no proof", async () => {
+    const { pushApproval, api, clock, hostEvents, db } = setup({ approvalTtlMs: 5_000 });
+    await pushApproval();
+    clock.advance(6_000);
+    const r = await api("/api/approvals/ob-1/decision", { action: "approve" });
+    expect(r.status).toBe(410);
+    expect(await r.json()).toMatchObject({ ok: false, error: "OUTBOX_EXPIRED", outboxId: "ob-1" });
+    expect(db.getApproval("ob-1")!.status).toBe("EXPIRED");
+    expect(hostEvents()).toHaveLength(0);
   });
 });
 

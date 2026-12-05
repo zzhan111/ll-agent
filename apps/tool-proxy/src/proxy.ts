@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { Hono } from "hono";
-import { canonicalJson, verifyApprovalProof } from "@ll/durable-kernel";
+import { canonicalJson, parseApprovalProofExpiry, verifyApprovalProof } from "@ll/durable-kernel";
 import { FINANCE_FORBIDDEN_TAGS, TOOLS_BY_DOMAIN, type Domain, type ProxyTool, type TimerClient } from "./tools.js";
 import { ToolError, Vault } from "./vault.js";
 import { ProxyDb } from "./world.js";
@@ -50,9 +50,18 @@ export function createProxyApp(cfg: ProxyConfig) {
 
   app.post("/v1/tools/:name", async (c) => {
     const name = c.req.param("name");
-    const caller = cfg.callers[bearer(c)];
+    const token = bearer(c);
+    const caller = cfg.callers[token];
     const taskId = c.req.header("x-task-id") ?? "";
-    if (!caller) { cfg.db.log(now(), null, name, taskId, "UNAUTHENTICATED"); return err(c, 401, "UNAUTHENTICATED", "bad or missing token"); }
+    if (!caller) {
+      const m = /^llht_(tech|finance)_/.exec(token);
+      if (m && m[1] !== cfg.domain) {
+        cfg.db.log(now(), null, name, taskId, "DOMAIN_TOKEN_MISMATCH");
+        return err(c, 403, "DOMAIN_TOKEN_MISMATCH", "cross-domain host token rejected");
+      }
+      cfg.db.log(now(), null, name, taskId, "UNAUTHENTICATED");
+      return err(c, 401, "UNAUTHENTICATED", "bad or missing token");
+    }
 
     const tool = tools.get(name);
     if (!tool) { cfg.db.log(now(), caller.name, name, taskId, "NOT_FOUND"); return err(c, 404, "UNKNOWN_TOOL", `no tool "${name}" in the ${cfg.domain} domain`); }
@@ -79,8 +88,16 @@ export function createProxyApp(cfg: ProxyConfig) {
         cfg.db.log(now(), caller.name, name, taskId, "APPROVAL_REQUIRED");
         return err(c, 403, "APPROVAL_REQUIRED", "write tools need a human-approval proof");
       }
-      if (!verifyApprovalProof(cfg.approvalSecret, proof, { domain: cfg.domain, taskId, outboxId, tool: name, args })) {
-        cfg.db.log(now(), caller.name, name, taskId, "APPROVAL_INVALID");
+      const rawSha = args && typeof args === "object" ? (args as Record<string, unknown>).candidateSha : undefined;
+      const artifactHash = typeof rawSha === "string" && rawSha.length > 0 ? rawSha : undefined;
+      const tNow = now();
+      if (!verifyApprovalProof(cfg.approvalSecret, proof, { domain: cfg.domain, taskId, outboxId, tool: name, args, ...(artifactHash ? { artifactHash } : {}) }, { now: tNow })) {
+        const exp = parseApprovalProofExpiry(proof);
+        if (exp !== null && exp <= tNow) {
+          cfg.db.log(tNow, caller.name, name, taskId, "APPROVAL_EXPIRED");
+          return err(c, 403, "APPROVAL_EXPIRED", "approval proof has expired");
+        }
+        cfg.db.log(tNow, caller.name, name, taskId, "APPROVAL_INVALID");
         return err(c, 403, "APPROVAL_INVALID", "approval proof does not match this call");
       }
     }

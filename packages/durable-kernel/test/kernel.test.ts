@@ -344,4 +344,42 @@ describe("approval proof", () => {
     expect(ctxs).toHaveLength(1);
     expect(ctxs[0]).toMatchObject({ outboxId: id, approvalProof: "PROOF", idempotencyKey: "t1:w1" });
   });
+
+  it("approval proof expires after TTL and binds optional artifactHash", async () => {
+    const { approvalProof, verifyApprovalProof, parseApprovalProofExpiry } = await import("../src/index.js");
+    const base = { domain: "tech", taskId: "t1", outboxId: "ob1", tool: "git_create_pr", args: { x: 1 }, artifactHash: "deadbeef" };
+    const p = approvalProof("s3cret", base, { now: 10_000, ttlMs: 5_000 });
+    expect(parseApprovalProofExpiry(p)).toBe(15_000);
+    expect(verifyApprovalProof("s3cret", p, base, { now: 14_999 })).toBe(true);
+    expect(verifyApprovalProof("s3cret", p, base, { now: 15_000 })).toBe(false);
+    expect(verifyApprovalProof("s3cret", p, { ...base, artifactHash: "cafebabe" }, { now: 14_000 })).toBe(false);
+  });
+
+  it("expired pending outbox refuses late approval with OUTBOX_EXPIRED", async () => {
+    let now = 1_000;
+    const o = opts({ script: [[{ id: "w1", tool: "create_pr", args: {} }], "sleep"] as any });
+    const k0 = build(o, true); k0.close();
+    const reg = ToolRegistry.create([{ name: "create_pr", execute: () => 1 }]);
+    const k = Kernel.open(o.dataDir, "tech", "t1", { registry: reg, model: (k0 as any).o.model, clock: () => now, outboxTtlMs: 5_000 });
+    await k.handle(ev("r1"));
+    const ob = k.store.outbox()[0]!;
+    expect(ob.expiresAt).toBe(6_000);
+    now = 6_001;
+    const res = await k.handle(ev("d1", "outbox.decision", { outboxId: ob.id, decision: "APPROVED", proof: "p" }));
+    expect(res).toMatchObject({ ok: false, error: "OUTBOX_EXPIRED" });
+    expect(k.store.getOutbox(ob.id)!.status).toBe("EXPIRED");
+    expect(k.store.getEffect("w1")!.state).toBe("ERROR");
+    expect(execCount(o.execLog, "create_pr")).toBe(0);
+  });
+
+  it("deriveDomainHostToken derives distinct deterministic domain-bound tokens", async () => {
+    const { deriveDomainHostToken } = await import("../src/index.js");
+    const t1 = deriveDomainHostToken("master-secret", "tech");
+    const t2 = deriveDomainHostToken("master-secret", "tech");
+    const f1 = deriveDomainHostToken("master-secret", "finance");
+    expect(t1).toBe(t2);
+    expect(t1).toMatch(/^llht_tech_[0-9a-f]{64}$/);
+    expect(f1).toMatch(/^llht_finance_[0-9a-f]{64}$/);
+    expect(t1).not.toBe(f1);
+  });
 });

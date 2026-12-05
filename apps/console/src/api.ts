@@ -2,8 +2,52 @@ import type {
   Approval, ImMessage, Overview, ServiceTimer, Snapshot, TaskRef, TimersResponse, World,
 } from "./types";
 
-export const GATEWAY_URL = (import.meta.env.VITE_GATEWAY_URL ?? "http://127.0.0.1:4000").replace(/\/+$/, "");
-const TOKEN = import.meta.env.VITE_CONSOLE_TOKEN ?? "dev-console-token";
+export const DEFAULT_ALLOWED_GATEWAY_ORIGINS = [
+  "http://127.0.0.1:4000",
+  "http://localhost:4000",
+] as const;
+
+export function parseAllowedGatewayOrigins(raw?: string): string[] {
+  if (!raw || !raw.trim()) return [...DEFAULT_ALLOWED_GATEWAY_ORIGINS];
+  return raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map((entry) => {
+      const u = new URL(entry);
+      if (u.protocol !== "http:" && u.protocol !== "https:") {
+        throw new Error(`invalid allowed gateway origin protocol: ${entry}`);
+      }
+      if (u.username || u.password) {
+        throw new Error(`allowed gateway origin must not embed credentials: ${entry}`);
+      }
+      return u.origin;
+    });
+}
+
+export function assertAllowedGatewayOrigin(
+  rawUrl: string,
+  allowedOrigins: readonly string[] = DEFAULT_ALLOWED_GATEWAY_ORIGINS,
+): string {
+  const u = new URL(rawUrl);
+  if (u.protocol !== "http:" && u.protocol !== "https:") {
+    throw new Error(`GATEWAY_URL protocol not allowed: ${u.protocol}`);
+  }
+  if (u.username || u.password) {
+    throw new Error("GATEWAY_URL must not contain credentials");
+  }
+  if (!allowedOrigins.includes(u.origin)) {
+    throw new Error(`GATEWAY_URL origin ${u.origin} is not in allowlist (${allowedOrigins.join(", ")})`);
+  }
+  const pathname = u.pathname.replace(/\/+$/, "");
+  return `${u.origin}${pathname}`;
+}
+
+export const GATEWAY_URL = assertAllowedGatewayOrigin(
+  import.meta.env?.VITE_GATEWAY_URL ?? "http://127.0.0.1:4000",
+  parseAllowedGatewayOrigins(import.meta.env?.VITE_ALLOWED_GATEWAY_ORIGINS),
+);
+const TOKEN = import.meta.env?.VITE_CONSOLE_TOKEN ?? "dev-console-token";
 export const ACTOR = "console:operator";
 
 export class ApiError extends Error {
