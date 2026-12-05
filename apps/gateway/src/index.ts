@@ -2,3 +2,4 @@ export * from "./gateway.js";
 export * from "./db.js";
 export * from "./adapters.js";
 export * from "./signatures.js";
+export * from "./dingtalk-stream.js";

@@ -13,8 +13,22 @@ export class Vault {
     return new Vault(
       domain === "tech"
         ? { GIT_TOKEN: "ghp_mock_9f8e7d6c5b4a39281706", SENTRY_TOKEN: "sntrys_mock_1a2b3c4d5e6f7a8b" }
-        : { ERP_API_KEY: "erp_mock_live_77aa55bb33cc11dd", DINGTALK_APP_SECRET: "dt_mock_secret_0a1b2c3d4e5f6a7b" },
+        : {
+            ERP_API_KEY: "erp_mock_live_77aa55bb33cc11dd",
+            DINGTALK_APP_SECRET: "dt_mock_secret_0a1b2c3d4e5f6a7b",
+            DINGTALK_APP_KEY: "dt_mock_key_12345678",
+          },
     );
+  }
+  static fromEnv(domain: "tech" | "finance", env: Record<string, string | undefined>): Vault {
+    const base = Vault.mock(domain);
+    const keys = domain === "tech" ? ["GIT_TOKEN", "SENTRY_TOKEN"] : ["ERP_API_KEY", "DINGTALK_APP_SECRET", "DINGTALK_APP_KEY"];
+    const merged: Record<string, string> = {};
+    for (const k of keys) {
+      if (env[k]) merged[k] = env[k]!;
+      else if (base.secrets[k]) merged[k] = base.secrets[k];
+    }
+    return new Vault(merged);
   }
 }
 

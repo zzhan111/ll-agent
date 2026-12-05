@@ -27,6 +27,13 @@ services:
       PROXY_HOST_TOKEN: "${HOST_TOKEN_TECH:-dev-host-token-tech}"
       APPROVAL_SECRET: "${APPROVAL_SECRET:-dev-approval-secret}"
       ADMIN_TOKEN: "${ADMIN_TOKEN:-dev-admin-token}"
+      GITEE_MODE: "${GITEE_MODE:-fixture}"
+      GITEE_OWNER: "${GITEE_OWNER:-}"
+      GITEE_REPO: "${GITEE_REPO:-}"
+      GITEE_API_BASE: "${GITEE_API_BASE:-https://gitee.com/api/v5}"
+      GIT_TOKEN: "${GIT_TOKEN:-}"
+      TECH_SANDBOX_MODE: "${TECH_SANDBOX_MODE:-fixture}"
+      SANDBOX_LLM_BASE_URL: "${SANDBOX_LLM_BASE_URL:-http://127.0.0.1:8080/v1}"
     volumes: [proxy-tech-data:/data]
     networks: [tech]
 
@@ -43,7 +50,14 @@ services:
       ADMIN_TOKEN: "${ADMIN_TOKEN:-dev-admin-token}"
       TIMER_URL: "http://timer:4110"
       INTERNAL_TOKEN: "${INTERNAL_TOKEN:-dev-internal-token}"
-    volumes: [proxy-finance-data:/data]
+      FINANCE_DATA_MODE: "${FINANCE_DATA_MODE:-fixture}"
+      FINANCE_LEDGER_DIR: "${FINANCE_LEDGER_DIR:-/ledger}"
+      FINANCE_DINGTALK_MODE: "${FINANCE_DINGTALK_MODE:-fixture}"
+      DINGTALK_APP_KEY: "${DINGTALK_APP_KEY:-}"
+      DINGTALK_APP_SECRET: "${DINGTALK_APP_SECRET:-}"
+    volumes:
+      - proxy-finance-data:/data
+      - ./examples/finance-ledger:/ledger:ro
     networks: [finance]
 
   host-tech:
@@ -94,6 +108,16 @@ services:
       TIMER_URL: "http://timer:4110"
       PROXY_TECH_URL: "http://proxy-tech:4101"
       PROXY_FINANCE_URL: "http://proxy-finance:4102"
+      SENTRY_WEBHOOK_SECRET: "${SENTRY_WEBHOOK_SECRET:-}"
+      DINGTALK_CALLBACK_SECRET: "${DINGTALK_CALLBACK_SECRET:-}"
+      WECOM_CALLBACK_SECRET: "${WECOM_CALLBACK_SECRET:-}"
+      DINGTALK_MODE: "${DINGTALK_MODE:-fixture}"
+      DINGTALK_CLIENT_ID: "${DINGTALK_CLIENT_ID:-}"
+      DINGTALK_CLIENT_SECRET: "${DINGTALK_CLIENT_SECRET:-}"
+      DINGTALK_CORP_ID: "${DINGTALK_CORP_ID:-}"
+      DINGTALK_TECH_CONVERSATIONS: "${DINGTALK_TECH_CONVERSATIONS:-}"
+      TECH_APPROVERS: "${TECH_APPROVERS:-}"
+      FINANCE_APPROVERS: "${FINANCE_APPROVERS:-}"
     ports: ["4000:4000"]
     volumes: [gateway-data:/data]
     networks: [edge, tech, finance]
@@ -103,7 +127,8 @@ services:
     working_dir: /app/apps/console
     command: sh -c "pnpm exec vite build && pnpm exec vite preview --host 0.0.0.0 --port 5173"
     environment:
-      VITE_GATEWAY_URL: "http://localhost:4000"
+      VITE_GATEWAY_URL: "${VITE_GATEWAY_URL:-http://localhost:4000}"
+      VITE_ALLOWED_GATEWAY_ORIGINS: "${VITE_ALLOWED_GATEWAY_ORIGINS:-http://127.0.0.1:4000,http://localhost:4000}"
       VITE_CONSOLE_TOKEN: "${CONSOLE_TOKEN:-dev-console-token}"
     ports: ["5173:5173"]
     networks: [edge]

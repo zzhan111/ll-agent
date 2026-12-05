@@ -2,6 +2,10 @@ import { createHash } from "node:crypto";
 import { Hono } from "hono";
 import { canonicalJson, parseApprovalProofExpiry, verifyApprovalProof } from "@ll/durable-kernel";
 import { FINANCE_FORBIDDEN_TAGS, TOOLS_BY_DOMAIN, type Domain, type ProxyTool, type TimerClient } from "./tools.js";
+import type { DingTalkOutboundSender } from "./dingtalk-outbound.js";
+import type { FinanceLedger } from "./finance-ledger.js";
+import type { GiteeAdapter } from "./gitee.js";
+import type { SandboxRunner } from "./sandbox.js";
 import { ToolError, Vault } from "./vault.js";
 import { ProxyDb } from "./world.js";
 
@@ -25,6 +29,10 @@ export interface ProxyConfig {
   /** An IN_FLIGHT record older than this is treated as a dead attempt and re-executed. */
   inflightTimeoutMs?: number;
   extraTools?: ProxyTool[];
+  sandbox?: SandboxRunner;
+  gitee?: GiteeAdapter;
+  financeLedger?: FinanceLedger;
+  dingtalkSender?: DingTalkOutboundSender;
 }
 
 const sha = (v: unknown) => createHash("sha256").update(canonicalJson(v)).digest("hex");
@@ -133,7 +141,17 @@ export function createProxyApp(cfg: ProxyConfig) {
     let payload: any;
     try {
       const result = await tool.handler(args, {
-        domain: cfg.domain, vault, world: cfg.db, now: now(), taskId, idempotencyKey: key, timers: cfg.timers,
+        domain: cfg.domain,
+        vault,
+        world: cfg.db,
+        now: now(),
+        taskId,
+        idempotencyKey: key,
+        timers: cfg.timers,
+        sandbox: cfg.sandbox,
+        gitee: cfg.gitee,
+        financeLedger: cfg.financeLedger,
+        dingtalkSender: cfg.dingtalkSender,
       });
       payload = { ok: true, result };
     } catch (e) {

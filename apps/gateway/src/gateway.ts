@@ -21,6 +21,7 @@ import {
   verifyWeComSignature,
 } from "./signatures.js";
 import type { Domain, GatewayDb } from "./db.js";
+import type { DingTalkCardTransport } from "./dingtalk-stream.js";
 
 export interface GatewayConfig {
   db: GatewayDb;
@@ -47,6 +48,14 @@ export interface GatewayConfig {
   externalSecrets?: { sentry?: string; dingtalk?: string; wecom?: string };
   /** Allowed timestamp skew for signed external callbacks in ms. Default 5 min. */
   signatureMaxSkewMs?: number;
+  /** Optional DingTalk enterprise corpId anchor (rejects mismatched corpId). */
+  dingtalkCorpId?: string;
+  /** Per-domain approver staffId allowlists for IM card callbacks. */
+  approvers?: { tech?: string[]; finance?: string[] };
+  /** DingTalk conversationIds routed to tech domain (otherwise `/tech`, `[tech]`, `#sre` prefix routes to tech). */
+  dingtalkTechConversations?: string[];
+  /** Optional live DingTalk interactive card transport (Stream delivery). */
+  cardTransport?: DingTalkCardTransport;
 }
 
 export const DOMAINS: readonly Domain[] = ["tech", "finance"];
@@ -109,6 +118,10 @@ interface HostCreate {
 }
 
 export function createGatewayApp(cfg: GatewayConfig) {
+  return createGatewayRuntime(cfg).app;
+}
+
+export function createGatewayRuntime(cfg: GatewayConfig) {
   const db = cfg.db;
   const now = cfg.clock ?? Date.now;
   const doFetch = cfg.fetch ?? fetch;
@@ -226,21 +239,33 @@ export function createGatewayApp(cfg: GatewayConfig) {
     });
   }
 
-  /** IM text message -> finance task. Used by `/im/{dingtalk,wecom}/message` and `/api/demo/finance`. */
+  /** IM text message -> finance or tech task. Used by `/im/{dingtalk,wecom}/message`, Stream, and `/api/demo/finance`. */
   async function ingestImMessage(channel: Channel, body: any, explicitRequestId?: string | null): Promise<Result> {
+    if (channel === "dingtalk" && cfg.dingtalkCorpId) {
+      const corp = body?.senderCorpId ?? body?.corpId;
+      if (corp !== cfg.dingtalkCorpId) {
+        return { status: 403, body: { ok: false, error: "CORP_ID_MISMATCH", message: "corpId does not match configured enterprise" } };
+      }
+    }
     const n: Normalised<InboundText> = channel === "dingtalk" ? normalizeDingTalkMessage(body) : normalizeWeComMessage(body);
     if (!n.ok) return badInput(n);
     const m = n.value;
     const requestId = pickRequestId(explicitRequestId, body?.requestId, m.nativeId);
     if (!requestId) return missingRequestId;
+    const isTech =
+      channel === "dingtalk" &&
+      ((cfg.dingtalkTechConversations?.includes(m.conversationId) ?? false) || /^(\/tech\b|\[tech\]|#sre\b)/i.test(m.text));
+    const domain: Domain = isTech ? "tech" : "finance";
+    const template = isTech ? "sre-guard" : "ap-reconciler";
+    const taskId = deriveTaskId(isTech ? "sre" : "ap", requestId);
     return deliver(`im/${channel}/message`, {
       requestId,
-      domain: "finance",
-      taskId: deriveTaskId("ap", requestId),
+      domain,
+      taskId,
       source: channel,
       type: "im.message",
       payload: { sender: m.sender, text: m.text, conversationId: m.conversationId, msgId: m.msgId ?? requestId },
-      create: { template: "ap-reconciler", title: Array.from(m.text).slice(0, 30).join("") },
+      create: { template, title: Array.from(m.text).slice(0, 30).join("") },
     });
   }
 
@@ -248,6 +273,13 @@ export function createGatewayApp(cfg: GatewayConfig) {
   async function decide(route: string, source: string, requestId: string, a: Omit<CardAction, "channel" | "nativeId">): Promise<Result> {
     const row = db.getApproval(a.outboxId);
     if (!row) return { status: 404, body: { ok: false, error: "OUTBOX_NOT_FOUND", outboxId: a.outboxId } };
+    const allow = cfg.approvers?.[row.domain];
+    if (allow?.length && source !== "console" && !allow.includes(a.actor)) {
+      return {
+        status: 403,
+        body: { ok: false, error: "APPROVER_FORBIDDEN", domain: row.domain, actor: a.actor },
+      };
+    }
     const decision = a.action === "approve" ? "APPROVED" : "REJECTED";
     return idempotent(route, requestId, async () => {
       if (row.status === "EXPIRED" || (row.status === "PENDING" && row.expiresAt != null && now() > row.expiresAt)) {
@@ -278,6 +310,9 @@ export function createGatewayApp(cfg: GatewayConfig) {
       const card = renderDingTalkApprovalCard({ ...row, status: decision, decidedBy: a.actor, decisionNote: a.note ?? null });
       if (db.decideApproval(row.outboxId, { status: decision, by: a.actor, note: a.note ?? null, at: now(), card })) {
         db.pushIm({ channel: "dingtalk", kind: "card_update", toUser: APPROVER_BY_DOMAIN[row.domain], payload: card, createdAt: now() });
+        if (cfg.cardTransport) {
+          await cfg.cardTransport.updateCard(card).catch(() => {});
+        }
       }
       return { status: 200, body: { ...body, approval: db.getApproval(row.outboxId) } };
     });
@@ -363,12 +398,32 @@ export function createGatewayApp(cfg: GatewayConfig) {
     const ob = b.outbox as OutboxRow | undefined;
     if (!isDomain(b.domain) || !b.taskId || !ob?.id || !ob.tool)
       return c.json({ ok: false, error: "BAD_REQUEST", message: "domain (tech|finance), taskId, outbox.id and outbox.tool required" }, 400);
-    const card = renderDingTalkApprovalCard({ outboxId: ob.id, domain: b.domain, taskId: b.taskId, tool: ob.tool, args: ob.args, summary: ob.summary ?? "" });
     const t = now();
     const expiresAt = typeof ob.expiresAt === "number" ? ob.expiresAt : t + approvalTtlMs;
+    const argsObj = ob.args && typeof ob.args === "object" ? (ob.args as Record<string, unknown>) : {};
+    const card = renderDingTalkApprovalCard({
+      outboxId: ob.id,
+      domain: b.domain,
+      taskId: b.taskId,
+      tool: ob.tool,
+      args: ob.args,
+      summary: ob.summary ?? "",
+      expiresAt,
+      artifactHash: typeof argsObj.candidateSha === "string" ? argsObj.candidateSha : null,
+      checksSummary: typeof argsObj.checksSummary === "string" ? argsObj.checksSummary : null,
+      rollbackHint: typeof argsObj.rollbackHint === "string" ? argsObj.rollbackHint : null,
+      affectedPaths: Array.isArray(argsObj.changedFiles) ? argsObj.changedFiles.map(String) : null,
+    });
     const inserted = db.insertApproval({ outboxId: ob.id, domain: b.domain, taskId: b.taskId, tool: ob.tool, args: ob.args, summary: ob.summary ?? "", card, createdAt: t, expiresAt });
-    if (inserted) db.pushIm({ channel: "dingtalk", kind: "approval_card", toUser: APPROVER_BY_DOMAIN[b.domain as Domain], payload: card, createdAt: t });
-    return c.json({ ok: true, cardRef: `card-${ob.id}`, duplicate: !inserted });
+    let cardRef = `card-${ob.id}`;
+    if (inserted) {
+      db.pushIm({ channel: "dingtalk", kind: "approval_card", toUser: APPROVER_BY_DOMAIN[b.domain as Domain], payload: card, createdAt: t });
+      if (cfg.cardTransport) {
+        const delivered = await cfg.cardTransport.deliverCard(card, APPROVER_BY_DOMAIN[b.domain as Domain]).catch(() => null);
+        if (delivered?.cardRef) cardRef = delivered.cardRef;
+      }
+    }
+    return c.json({ ok: true, cardRef, duplicate: !inserted });
   });
 
   app.post("/internal/events", async (c) => {
@@ -429,6 +484,33 @@ export function createGatewayApp(cfg: GatewayConfig) {
     const d = c.req.param("domain");
     if (!isDomain(d)) return c.json({ ok: false, error: "UNKNOWN_DOMAIN" }, 404);
     return send(c, await proxy(`${trim(cfg.hosts[d].url)}/tasks/${encodeURIComponent(c.req.param("taskId"))}`, { headers: internalHeaders }));
+  });
+
+  app.get("/api/tasks/:domain/:taskId/evidence", async (c) => {
+    const d = c.req.param("domain");
+    if (!isDomain(d)) return c.json({ ok: false, error: "UNKNOWN_DOMAIN" }, 404);
+    const taskId = c.req.param("taskId");
+    const snapRes = await proxy(`${trim(cfg.hosts[d].url)}/tasks/${encodeURIComponent(taskId)}`, { headers: internalHeaders });
+    if (snapRes.status >= 400) return send(c, snapRes);
+    const worldRes = await proxy(`${trim(cfg.proxyUrls[d])}/v1/_world`, { headers: { authorization: `Bearer ${cfg.adminToken}` } });
+    const worldEffects =
+      worldRes.status < 300 && Array.isArray(worldRes.body?.effects)
+        ? worldRes.body.effects.filter((e: any) => typeof e.idem_key === "string" && e.idem_key.startsWith(`${taskId}:`))
+        : [];
+    const approvals = db.listApprovals().filter((a) => a.domain === d && a.taskId === taskId);
+    const snap = snapRes.body ?? {};
+    return c.json({
+      taskId,
+      domain: d,
+      exportedAt: now(),
+      auditIntact: !!snap.auditIntact,
+      task: snap.task ?? null,
+      approvals,
+      business: snap.business ?? {},
+      memory: snap.memory ?? {},
+      worldEffects,
+      audit: snap.audit ?? [],
+    });
   });
 
   app.get("/api/approvals", (c) => {
@@ -522,5 +604,10 @@ export function createGatewayApp(cfg: GatewayConfig) {
     return send(c, await ingestImMessage("dingtalk", demoDingTalkMessage(text), requestId));
   });
 
-  return app;
+  const handleDingTalkStreamMessage = async (body: any, explicitRequestId?: string | null) =>
+    ingestImMessage("dingtalk", body, explicitRequestId);
+  const handleDingTalkStreamCard = async (body: any, explicitRequestId?: string | null) =>
+    cardCallback("dingtalk", body, explicitRequestId ?? undefined);
+
+  return { app, handleDingTalkStreamMessage, handleDingTalkStreamCard };
 }

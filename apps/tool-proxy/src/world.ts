@@ -25,6 +25,19 @@ export class ProxyDb {
         id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, caller TEXT, tool TEXT, task_id TEXT,
         outcome TEXT NOT NULL, detail TEXT
       );
+      CREATE TABLE IF NOT EXISTS sandbox_jobs (
+        idem_key TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('RUNNING','DONE','FAILED')),
+        container_id TEXT,
+        candidate_sha TEXT,
+        changed_files TEXT,
+        checks_json TEXT,
+        result_json TEXT,
+        launch_count INTEGER NOT NULL DEFAULT 1,
+        started_at INTEGER NOT NULL,
+        finished_at INTEGER
+      );
     `);
   }
   close() { this.db.close(); }
@@ -46,4 +59,45 @@ export class ProxyDb {
       .run(at, caller, tool, taskId, outcome, detail === undefined ? null : JSON.stringify(detail));
   }
   callLog(): any[] { return this.db.prepare("SELECT * FROM call_log ORDER BY id").all(); }
+
+  getSandboxJob(idemKey: string): any | undefined {
+    return this.db.prepare("SELECT * FROM sandbox_jobs WHERE idem_key=?").get(idemKey);
+  }
+  insertSandboxJob(j: { idemKey: string; taskId: string; containerId?: string | null; startedAt: number }) {
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO sandbox_jobs(idem_key,task_id,status,container_id,launch_count,started_at)
+         VALUES (?,?,'RUNNING',?,1,?)`,
+      )
+      .run(j.idemKey, j.taskId, j.containerId ?? null, j.startedAt);
+  }
+  finishSandboxJob(
+    idemKey: string,
+    d: {
+      status: "DONE" | "FAILED";
+      containerId?: string | null;
+      candidateSha?: string | null;
+      changedFiles?: string[];
+      checks?: unknown;
+      result?: unknown;
+      finishedAt: number;
+    },
+  ) {
+    this.db
+      .prepare(
+        `UPDATE sandbox_jobs
+         SET status=?, container_id=COALESCE(?,container_id), candidate_sha=?, changed_files=?, checks_json=?, result_json=?, finished_at=?
+         WHERE idem_key=?`,
+      )
+      .run(
+        d.status,
+        d.containerId ?? null,
+        d.candidateSha ?? null,
+        d.changedFiles ? JSON.stringify(d.changedFiles) : null,
+        d.checks !== undefined ? JSON.stringify(d.checks) : null,
+        d.result !== undefined ? JSON.stringify(d.result) : null,
+        d.finishedAt,
+        idemKey,
+      );
+  }
 }

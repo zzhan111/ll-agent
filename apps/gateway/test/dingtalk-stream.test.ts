@@ -1,0 +1,275 @@
+import { describe, expect, it } from "vitest";
+import {
+  createGatewayRuntime,
+  createLiveDingTalkCardTransport,
+  DingTalkStreamClient,
+  GatewayDb,
+  type StreamSocket,
+} from "../src/index.js";
+import { FakeHost, json, TOKENS, URLS } from "./fakes.js";
+
+function setupRuntime(over: Parameters<typeof createGatewayRuntime>[0] extends infer C ? Partial<C> : never = {}) {
+  const db = new GatewayDb(":memory:");
+  const hosts = { tech: new FakeHost("tech"), finance: new FakeHost("finance") };
+  let t = Date.now();
+  const fakeFetch = (async (input: any, init: RequestInit = {}) => {
+    const url = new URL(String(input));
+    const method = (init.method ?? "GET").toUpperCase();
+    const body = init.body ? JSON.parse(String(init.body)) : undefined;
+    if (url.origin === URLS.tech) return hosts.tech.handle(method, url.pathname, body);
+    if (url.origin === URLS.finance) return hosts.finance.handle(method, url.pathname, body);
+    if (url.origin === URLS.proxyTech || url.origin === URLS.proxyFinance) {
+      return json({
+        domain: url.origin === URLS.proxyTech ? "tech" : "finance",
+        effects: [{ id: 1, idem_key: "ap-1:c1", system: "dingtalk", kind: "message", payload: { to: "vendor" } }],
+        calls: [],
+      });
+    }
+    return json({ ok: true });
+  }) as typeof fetch;
+
+  const runtime = createGatewayRuntime({
+    db,
+    hosts: { tech: { url: URLS.tech }, finance: { url: URLS.finance } },
+    fetch: fakeFetch,
+    internalToken: TOKENS.internal,
+    consoleToken: TOKENS.console,
+    approvalSecret: TOKENS.secret,
+    timerUrl: URLS.timer,
+    proxyUrls: { tech: URLS.proxyTech, finance: URLS.proxyFinance },
+    adminToken: TOKENS.admin,
+    clock: () => (t += 1),
+    ...over,
+  });
+  return { runtime, db, hosts };
+}
+
+describe("DingTalk Stream outbound client & card transport", () => {
+  it("opens outbound connection, ACKs ping, routes tech/finance messages, and dispatches card callbacks", async () => {
+    const delivered: any[] = [];
+    const updated: any[] = [];
+    const { runtime, hosts } = setupRuntime({
+      dingtalkCorpId: "corp-acme",
+      dingtalkTechConversations: ["cid-tech-group"],
+      approvers: { tech: ["tech-lead"], finance: ["fin-cfo"] },
+      cardTransport: {
+        async deliverCard(card, toUser) {
+          delivered.push({ card, toUser });
+          return { cardRef: `stream-${card.outTrackId}` };
+        },
+        async updateCard(card) {
+          updated.push(card);
+        },
+      },
+    });
+
+    let wsUrl = "";
+    const sentFrames: any[] = [];
+    const fakeWs: StreamSocket = {
+      onmessage: null,
+      onclose: null,
+      onerror: null,
+      send(data) {
+        sentFrames.push(JSON.parse(data));
+      },
+      close() {},
+    };
+    const stream = new DingTalkStreamClient({
+      clientId: "app-key",
+      clientSecret: "app-secret",
+      apiBase: "https://dingtalk.internal",
+      fetch: (async (url: any, init: any) => {
+        expect(String(url)).toBe("https://dingtalk.internal/v1.0/gateway/connections/open");
+        expect(JSON.parse(init.body)).toMatchObject({ clientId: "app-key", clientSecret: "app-secret" });
+        return json({ endpoint: "wss://wss.dingtalk.internal/connect", ticket: "tk-1" });
+      }) as typeof fetch,
+      createWebSocket: (u) => {
+        wsUrl = u;
+        return fakeWs;
+      },
+      onBotMessage: async (payload, headers) => {
+        await runtime.handleDingTalkStreamMessage(payload, headers.messageId);
+      },
+      onCardCallback: async (payload, headers) => {
+        const r = await runtime.handleDingTalkStreamCard(payload, headers.messageId);
+        return r.body;
+      },
+    });
+
+    await stream.start();
+    expect(wsUrl).toBe("wss://wss.dingtalk.internal/connect?ticket=tk-1");
+
+    // 1. Ping frame
+    await stream.handleFrame(JSON.stringify({ type: "SYSTEM", headers: { messageId: "m-ping", topic: "ping" }, data: { opaque: "p1" } }));
+    expect(sentFrames[0]).toMatchObject({ code: 200, headers: { messageId: "m-ping" } });
+
+    // 2. Tech message routed to tech host
+    await stream.handleFrame(
+      JSON.stringify({
+        type: "CALLBACK",
+        headers: { messageId: "m-tech", topic: "/v1.0/im/bot/messages/get" },
+        data: JSON.stringify({
+          senderCorpId: "corp-acme",
+          msgId: "dm-tech-1",
+          conversationId: "cid-tech-group",
+          senderNick: "张工",
+          senderStaffId: "s-tech",
+          msgtype: "text",
+          text: { content: "order-api 报错排查" },
+        }),
+      }),
+    );
+    expect(hosts.tech.tasks.size).toBe(1);
+    expect(hosts.finance.tasks.size).toBe(0);
+
+    // 3. Finance message routed to finance host
+    await stream.handleFrame(
+      JSON.stringify({
+        type: "CALLBACK",
+        headers: { messageId: "m-fin", topic: "/v1.0/im/bot/messages/get" },
+        data: JSON.stringify({
+          senderCorpId: "corp-acme",
+          msgId: "dm-fin-1",
+          conversationId: "cid-fin-group",
+          senderNick: "王会计",
+          senderStaffId: "s-fin",
+          msgtype: "text",
+          text: { content: "对账 PO-2026-0417" },
+        }),
+      }),
+    );
+    expect(hosts.finance.tasks.size).toBe(1);
+
+    // 4. Push internal approval -> Stream card transport delivers with callbackType STREAM + HITL fields
+    hosts.tech.tasks.set("sre-1", { template: "sre-guard", events: [] });
+    const pushRes = await runtime.app.request("/internal/approvals", {
+      method: "POST",
+      headers: { authorization: `Bearer ${TOKENS.internal}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        domain: "tech",
+        taskId: "sre-1",
+        outbox: {
+          id: "ob-stream-1",
+          callId: "c1",
+          tool: "git_merge_pr",
+          args: { pr_number: 7, candidateSha: "sha-123", changedFiles: ["src/a.ts"], checksSummary: "all green", rollbackHint: "git revert sha-123" },
+          summary: "合并 PR #7",
+        },
+      }),
+    });
+    expect(pushRes.status).toBe(200);
+    expect(await pushRes.json()).toMatchObject({ ok: true, cardRef: "stream-ob-stream-1" });
+    expect(delivered[0].card.callbackType).toBe("STREAM");
+    expect(delivered[0].card.cardData.cardParamMap.artifactHash).toBe("sha-123");
+
+    // 5. Card callback via Stream updates card
+    await stream.handleFrame(
+      JSON.stringify({
+        type: "CALLBACK",
+        headers: { messageId: "m-cb", topic: "/v1.0/card/instances/callback" },
+        data: JSON.stringify({
+          outTrackId: "ob-stream-1",
+          userId: "tech-lead",
+          callbackId: "cb-stream-1",
+          content: JSON.stringify({ cardPrivateData: { params: { action: "approve" } } }),
+        }),
+      }),
+    );
+    expect(updated).toHaveLength(1);
+    expect(updated[0].cardData.cardParamMap.status).toBe("APPROVED");
+    stream.stop();
+  });
+
+  it("enforces corpId anchor and per-domain approver RBAC (T19)", async () => {
+    const { runtime, hosts } = setupRuntime({
+      dingtalkCorpId: "corp-acme",
+      approvers: { tech: ["tech-lead"], finance: ["fin-cfo"] },
+    });
+
+    hosts.finance.tasks.set("ap-1", { template: "ap-reconciler", events: [] });
+
+    const wrongCorp = await runtime.handleDingTalkStreamMessage({
+      senderCorpId: "corp-evil",
+      msgId: "m1",
+      conversationId: "cid",
+      msgtype: "text",
+      text: { content: "hi" },
+    });
+    expect(wrongCorp.status).toBe(403);
+    expect(wrongCorp.body.error).toBe("CORP_ID_MISMATCH");
+
+    await runtime.app.request("/internal/approvals", {
+      method: "POST",
+      headers: { authorization: `Bearer ${TOKENS.internal}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        domain: "finance",
+        taskId: "ap-1",
+        outbox: { id: "ob-fin", callId: "c1", tool: "dingtalk_send_message", args: { to: "v", text: "hi" }, summary: "发消息" },
+      }),
+    });
+
+    const forbidden = await runtime.handleDingTalkStreamCard({
+      outTrackId: "ob-fin",
+      userId: "tech-lead",
+      callbackId: "cb-bad",
+      content: JSON.stringify({ cardPrivateData: { params: { action: "approve" } } }),
+    });
+    expect(forbidden.status).toBe(403);
+    expect(forbidden.body.error).toBe("APPROVER_FORBIDDEN");
+
+    const allowed = await runtime.handleDingTalkStreamCard({
+      outTrackId: "ob-fin",
+      userId: "fin-cfo",
+      callbackId: "cb-ok",
+      content: JSON.stringify({ cardPrivateData: { params: { action: "approve" } } }),
+    });
+    expect(allowed.status).toBe(200);
+    expect(allowed.body.decision).toBe("APPROVED");
+  });
+
+  it("createLiveDingTalkCardTransport caches token and delivers STREAM cards", async () => {
+    const calls: string[] = [];
+    const tr = createLiveDingTalkCardTransport({
+      clientId: "cid",
+      clientSecret: "csec",
+      apiBase: "https://dingtalk.internal",
+      fetch: (async (url: any, init: any) => {
+        calls.push(`${init.method} ${url}`);
+        if (String(url).endsWith("/oauth2/accessToken")) {
+          return json({ accessToken: "tk-live", expireIn: 7200 });
+        }
+        return json({ success: true });
+      }) as typeof fetch,
+    });
+    const r = await tr.deliverCard({ cardTemplateId: "tpl", outTrackId: "ob-1", cardData: { cardParamMap: {} } }, "fin-cfo");
+    expect(r.cardRef).toBe("ob-1");
+    await tr.updateCard({ outTrackId: "ob-1", cardData: { cardParamMap: { status: "APPROVED" } } });
+    expect(calls).toEqual([
+      "POST https://dingtalk.internal/v1.0/oauth2/accessToken",
+      "POST https://dingtalk.internal/v1.0/card/instances/createAndDeliver",
+      "PUT https://dingtalk.internal/v1.0/card/instances",
+    ]);
+  });
+
+  it("GET /api/tasks/:domain/:taskId/evidence exports compliance bundle", async () => {
+    const { runtime, hosts } = setupRuntime();
+    hosts.finance.tasks.set("ap-1", { template: "ap-reconciler", events: [] });
+    await runtime.app.request("/internal/approvals", {
+      method: "POST",
+      headers: { authorization: `Bearer ${TOKENS.internal}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        domain: "finance",
+        taskId: "ap-1",
+        outbox: { id: "ob-ev", callId: "c1", tool: "dingtalk_send_message", args: {}, summary: "对账" },
+      }),
+    });
+    const r = await runtime.app.request("/api/tasks/finance/ap-1/evidence", {
+      headers: { authorization: `Bearer ${TOKENS.console}` },
+    });
+    expect(r.status).toBe(200);
+    const ev = await r.json();
+    expect(ev.taskId).toBe("ap-1");
+    expect(ev.approvals).toHaveLength(1);
+    expect(ev.worldEffects).toHaveLength(1);
+  });
+});

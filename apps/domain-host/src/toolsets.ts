@@ -52,9 +52,22 @@ export function techTools(cfg: ProxyClientCfg): ToolDef[] {
       parameters: { type: "object", properties: { service: str("服务名，如 order-api") }, required: ["service"] } }),
     t({ name: "git_list_prs", description: "列出已存在的 PR（只读）。写操作被中断后，用它核查是否真的已经生效。", replay: "safe", risk: "read",
       parameters: { type: "object", properties: { branch: str("可选：按分支过滤") } } }),
+    t({ name: "sandbox_run_blueprint", description: "在无密钥隔离沙箱中运行编码蓝图并执行本地增量检查，产出 candidateSha（只读副作用，按 Idempotency-Key 自动重连）。", replay: "safe", risk: "read",
+      parameters: {
+        type: "object",
+        properties: {
+          task_prompt: str("编码任务与上下文"),
+          owned_paths: { type: "array", items: { type: "string" }, description: "允许修改的文件路径/通配符白名单" },
+          base_ref: str("可选：基准分支或 commit"),
+        },
+        required: ["task_prompt", "owned_paths"],
+      } }),
     t({ name: "git_create_pr", description: "创建 Pull Request（写操作，需要人工审批后才会真正执行）", replay: "unsafe", risk: "write",
       summarize: (a: any) => `提交 PR「${a.title}」（分支 ${a.branch}，diff ${String(a.diff ?? "").split("\n").length} 行）`,
-      parameters: { type: "object", properties: { title: str("PR 标题"), branch: str("分支名"), body: str("PR 描述"), diff: str("unified diff") }, required: ["title", "branch", "diff"] } }),
+      parameters: { type: "object", properties: { title: str("PR 标题"), branch: str("分支名"), body: str("PR 描述"), diff: str("unified diff"), candidateSha: str("可选：沙箱产物 SHA") }, required: ["title", "branch", "diff"] } }),
+    t({ name: "git_merge_pr", description: "合并已审批的 Pull Request（写操作，合并前强校验 head SHA 未被篡改）", replay: "unsafe", risk: "write",
+      summarize: (a: any) => `合并 PR #${a.pr_number}（SHA ${String(a.candidateSha ?? "").slice(0, 8)}）`,
+      parameters: { type: "object", properties: { pr_number: { type: "number", description: "PR 编号" }, candidateSha: str("审批通过时的 head SHA") }, required: ["pr_number", "candidateSha"] } }),
   ];
 }
 

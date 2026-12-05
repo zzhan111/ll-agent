@@ -217,6 +217,43 @@
         { "package": "@ll/domain-host", "match": "the host refuses to boot with business secrets in its environment" }
       ],
       "description": "原 U4 闭环：支持由 HOST_TOKEN_MASTER_SECRET 经 HKDF 派生域绑定 token（llht_<domain>_<hex>），proxy 显式拒绝跨域 token（403 DOMAIN_TOKEN_MISMATCH / 401），host 启动期严禁持有 master secret。"
+    },
+    {
+      "id": "T16",
+      "title": "沙箱零业务密钥与纯推理代理边界",
+      "type": "test",
+      "tests": [
+        { "package": "@ll/tool-proxy", "match": "enforces zero secrets in sandbox env and inference-only LLM proxy URL (T16)" }
+      ],
+      "description": "tech 沙箱环境变量禁止出现业务/Git/审批密钥；LLM 代理地址禁止指向 /mcp、/admin、/internal 等控制面路径。"
+    },
+    {
+      "id": "T17",
+      "title": "宿主机 owned_paths 物理写围栏与受保护文件拦截",
+      "type": "test",
+      "tests": [
+        { "package": "@ll/tool-proxy", "match": "host-side owned_paths fence blocks protected files and out-of-bounds modifications (T17)" }
+      ],
+      "description": "沙箱触碰 .github/**、docs/invariants.json、Dockerfile* 或工单 owned_paths 白名单外文件时，宿主机 proxy-tech 硬拦截（403 OWNED_PATHS_VIOLATION）。"
+    },
+    {
+      "id": "T18",
+      "title": "sandbox_jobs 崩溃/并发 Re-attach 零双花",
+      "type": "test",
+      "tests": [
+        { "package": "@ll/tool-proxy", "match": "sandbox_jobs re-attaches after crash/timeout without launching a second container (T18)" }
+      ],
+      "description": "sandbox_jobs 持久化容器状态，崩溃恢复重放同一 Idempotency-Key 时直接挂靠既有容器/结果，launchCount 严格为 1。"
+    },
+    {
+      "id": "T19",
+      "title": "钉钉分域审批人鉴权与 Gitee 合并防 TOCTOU（HEAD_SHA_MISMATCH）",
+      "type": "test",
+      "tests": [
+        { "package": "@ll/gateway", "match": "enforces corpId anchor and per-domain approver RBAC (T19)" },
+        { "package": "@ll/tool-proxy", "match": "lists, creates, and merges PR; rejects merge with 409 HEAD_SHA_MISMATCH if head changed after approval" }
+      ],
+      "description": "钉钉侧锁定 corpId 与分域审批人名单（技术不可批财务，财务不可批技术）；Gitee 合并前实时校验远端 head SHA 与审批通过时的 candidateSha 一致。"
     }
   ]
 }
