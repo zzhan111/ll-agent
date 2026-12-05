@@ -16,6 +16,7 @@ export interface ApprovalRecord {
   decisionNote: string | null;
   createdAt: number;
   decidedAt: number | null;
+  expiresAt: number | null;
   card: unknown;
 }
 
@@ -56,7 +57,7 @@ export class GatewayDb {
       CREATE TABLE IF NOT EXISTS approvals (
         outbox_id TEXT PRIMARY KEY, domain TEXT NOT NULL, task_id TEXT NOT NULL, tool TEXT NOT NULL,
         args TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '', status TEXT NOT NULL,
-        decided_by TEXT, decision_note TEXT, created_at INTEGER NOT NULL, decided_at INTEGER, card TEXT
+        decided_by TEXT, decision_note TEXT, created_at INTEGER NOT NULL, decided_at INTEGER, expires_at INTEGER, card TEXT
       );
       CREATE INDEX IF NOT EXISTS approvals_status ON approvals(status, created_at);
       CREATE TABLE IF NOT EXISTS im_outbox (
@@ -64,6 +65,10 @@ export class GatewayDb {
         payload TEXT NOT NULL, created_at INTEGER NOT NULL
       );
     `);
+    const approvalCols = this.db.prepare("PRAGMA table_info(approvals)").all() as { name: string }[];
+    if (!approvalCols.some((c) => c.name === "expires_at")) {
+      this.db.exec("ALTER TABLE approvals ADD COLUMN expires_at INTEGER");
+    }
   }
 
   close() {
@@ -116,13 +121,13 @@ export class GatewayDb {
   // ---- approvals ----
 
   /** Returns true if the row was newly inserted. */
-  insertApproval(a: { outboxId: string; domain: Domain; taskId: string; tool: string; args: unknown; summary: string; card: unknown; createdAt: number }): boolean {
+  insertApproval(a: { outboxId: string; domain: Domain; taskId: string; tool: string; args: unknown; summary: string; card: unknown; createdAt: number; expiresAt?: number | null }): boolean {
     const r = this.db
       .prepare(
-        `INSERT OR IGNORE INTO approvals(outbox_id,domain,task_id,tool,args,summary,status,created_at,card)
-         VALUES (?,?,?,?,?,?,'PENDING',?,?)`,
+        `INSERT OR IGNORE INTO approvals(outbox_id,domain,task_id,tool,args,summary,status,created_at,expires_at,card)
+         VALUES (?,?,?,?,?,?,'PENDING',?,?,?)`,
       )
-      .run(a.outboxId, a.domain, a.taskId, a.tool, JSON.stringify(a.args ?? null), a.summary, a.createdAt, JSON.stringify(a.card));
+      .run(a.outboxId, a.domain, a.taskId, a.tool, JSON.stringify(a.args ?? null), a.summary, a.createdAt, a.expiresAt ?? null, JSON.stringify(a.card));
     return r.changes === 1;
   }
 
@@ -148,6 +153,15 @@ export class GatewayDb {
       this.db
         .prepare("UPDATE approvals SET status=?, decided_by=?, decision_note=?, decided_at=?, card=? WHERE outbox_id=? AND status='PENDING'")
         .run(d.status, d.by, d.note, d.at, JSON.stringify(d.card), outboxId).changes === 1
+    );
+  }
+
+  /** Marks a PENDING approval row EXPIRED. Returns true if the row changed. */
+  expireApproval(outboxId: string, at: number): boolean {
+    return (
+      this.db
+        .prepare("UPDATE approvals SET status='EXPIRED', decided_at=? WHERE outbox_id=? AND status='PENDING'")
+        .run(at, outboxId).changes === 1
     );
   }
 
@@ -185,6 +199,7 @@ function toApproval(r: any): ApprovalRecord {
     decisionNote: r.decision_note,
     createdAt: r.created_at,
     decidedAt: r.decided_at,
+    expiresAt: r.expires_at ?? null,
     card: r.card ? JSON.parse(r.card) : null,
   };
 }

@@ -14,6 +14,12 @@ import {
   type InboundText,
   type Normalised,
 } from "./adapters.js";
+import {
+  DEFAULT_SIGNATURE_MAX_SKEW_MS,
+  verifyDingTalkSignature,
+  verifySentrySignature,
+  verifyWeComSignature,
+} from "./signatures.js";
 import type { Domain, GatewayDb } from "./db.js";
 
 export interface GatewayConfig {
@@ -33,6 +39,14 @@ export interface GatewayConfig {
   clock?: () => number;
   /** An idempotency row still in progress after this long is treated as a crashed attempt. Default 5 min. */
   inflightTimeoutMs?: number;
+  /** Approval card expiration window in ms. Default 24 hours. */
+  approvalTtlMs?: number;
+  /** Approval proof TTL in ms. Default 5 min. */
+  proofTtlMs?: number;
+  /** External webhook/callback HMAC secrets (fail-closed 401 when unconfigured). */
+  externalSecrets?: { sentry?: string; dingtalk?: string; wecom?: string };
+  /** Allowed timestamp skew for signed external callbacks in ms. Default 5 min. */
+  signatureMaxSkewMs?: number;
 }
 
 export const DOMAINS: readonly Domain[] = ["tech", "finance"];
@@ -99,6 +113,9 @@ export function createGatewayApp(cfg: GatewayConfig) {
   const now = cfg.clock ?? Date.now;
   const doFetch = cfg.fetch ?? fetch;
   const staleMs = cfg.inflightTimeoutMs ?? 5 * 60_000;
+  const approvalTtlMs = cfg.approvalTtlMs ?? 24 * 60 * 60_000;
+  const proofTtlMs = cfg.proofTtlMs;
+  const maxSkewMs = cfg.signatureMaxSkewMs ?? DEFAULT_SIGNATURE_MAX_SKEW_MS;
   const trim = (u: string) => u.replace(/\/+$/, "");
   const internalHeaders = { "content-type": "application/json", authorization: `Bearer ${cfg.internalToken}` };
 
@@ -233,11 +250,22 @@ export function createGatewayApp(cfg: GatewayConfig) {
     if (!row) return { status: 404, body: { ok: false, error: "OUTBOX_NOT_FOUND", outboxId: a.outboxId } };
     const decision = a.action === "approve" ? "APPROVED" : "REJECTED";
     return idempotent(route, requestId, async () => {
+      if (row.status === "EXPIRED" || (row.status === "PENDING" && row.expiresAt != null && now() > row.expiresAt)) {
+        db.expireApproval(row.outboxId, now());
+        return { status: 410, body: { ok: false, error: "OUTBOX_EXPIRED", outboxId: row.outboxId } };
+      }
       const payload: Record<string, unknown> = { outboxId: row.outboxId, decision, actor: a.actor };
       if (a.note != null && a.note !== "") payload.note = a.note;
       if (typeof a.resume === "boolean") payload.resume = a.resume;
-      if (decision === "APPROVED")
-        payload.proof = approvalProof(cfg.approvalSecret, { domain: row.domain, taskId: row.taskId, outboxId: row.outboxId, tool: row.tool, args: row.args });
+      if (decision === "APPROVED") {
+        const rawSha = row.args && typeof row.args === "object" ? (row.args as Record<string, unknown>).candidateSha : undefined;
+        const artifactHash = typeof rawSha === "string" && rawSha.length > 0 ? rawSha : undefined;
+        payload.proof = approvalProof(
+          cfg.approvalSecret,
+          { domain: row.domain, taskId: row.taskId, outboxId: row.outboxId, tool: row.tool, args: row.args, ...(artifactHash ? { artifactHash } : {}) },
+          { now: now(), ttlMs: proofTtlMs },
+        );
+      }
 
       const h = await postHostEvent(row.domain, row.taskId, { requestId, source, type: "outbox.decision", payload });
       if (h.status >= 500) return hostFailure(h);
@@ -283,20 +311,42 @@ export function createGatewayApp(cfg: GatewayConfig) {
 
   app.get("/health", (c) => c.json({ ok: true, service: "gateway" }));
 
-  // ---- external (open in the MVP; signature verification hook goes here) ----
+  // ---- external (raw-body HMAC verification, fail-closed 401) ----
+
+  async function readSignedJson(c: Context, channel: "sentry" | Channel): Promise<{ ok: true; body: any } | { ok: false; res: Response }> {
+    const raw = Buffer.from(await c.req.arrayBuffer());
+    const h = (name: string) => c.req.header(name);
+    const tNow = now();
+    const verdict =
+      channel === "sentry"
+        ? verifySentrySignature(cfg.externalSecrets?.sentry, raw, h, tNow, maxSkewMs)
+        : channel === "dingtalk"
+          ? verifyDingTalkSignature(cfg.externalSecrets?.dingtalk, raw, h, tNow, maxSkewMs)
+          : verifyWeComSignature(cfg.externalSecrets?.wecom, raw, h, tNow, maxSkewMs);
+    if (!verdict.ok) {
+      return { ok: false, res: c.json({ ok: false, error: verdict.code, message: verdict.message }, 401) };
+    }
+    const text = raw.toString("utf8");
+    if (!text.trim()) return { ok: true, body: {} };
+    try {
+      return { ok: true, body: JSON.parse(text) };
+    } catch {
+      return { ok: false, res: send(c, badJson) };
+    }
+  }
 
   app.post("/webhooks/sentry", async (c) => {
-    const b = await readJson(c);
-    return send(c, b === undefined ? badJson : await ingestSentry(b, hdrId(c)));
+    const r = await readSignedJson(c, "sentry");
+    return r.ok ? send(c, await ingestSentry(r.body, hdrId(c))) : r.res;
   });
   for (const ch of ["dingtalk", "wecom"] as const) {
     app.post(`/im/${ch}/message`, async (c) => {
-      const b = await readJson(c);
-      return send(c, b === undefined ? badJson : await ingestImMessage(ch, b, hdrId(c)));
+      const r = await readSignedJson(c, ch);
+      return r.ok ? send(c, await ingestImMessage(ch, r.body, hdrId(c))) : r.res;
     });
     app.post(`/im/${ch}/card-callback`, async (c) => {
-      const b = await readJson(c);
-      return send(c, b === undefined ? badJson : await cardCallback(ch, b, hdrId(c)));
+      const r = await readSignedJson(c, ch);
+      return r.ok ? send(c, await cardCallback(ch, r.body, hdrId(c))) : r.res;
     });
   }
 
@@ -315,7 +365,8 @@ export function createGatewayApp(cfg: GatewayConfig) {
       return c.json({ ok: false, error: "BAD_REQUEST", message: "domain (tech|finance), taskId, outbox.id and outbox.tool required" }, 400);
     const card = renderDingTalkApprovalCard({ outboxId: ob.id, domain: b.domain, taskId: b.taskId, tool: ob.tool, args: ob.args, summary: ob.summary ?? "" });
     const t = now();
-    const inserted = db.insertApproval({ outboxId: ob.id, domain: b.domain, taskId: b.taskId, tool: ob.tool, args: ob.args, summary: ob.summary ?? "", card, createdAt: t });
+    const expiresAt = typeof ob.expiresAt === "number" ? ob.expiresAt : t + approvalTtlMs;
+    const inserted = db.insertApproval({ outboxId: ob.id, domain: b.domain, taskId: b.taskId, tool: ob.tool, args: ob.args, summary: ob.summary ?? "", card, createdAt: t, expiresAt });
     if (inserted) db.pushIm({ channel: "dingtalk", kind: "approval_card", toUser: APPROVER_BY_DOMAIN[b.domain as Domain], payload: card, createdAt: t });
     return c.json({ ok: true, cardRef: `card-${ob.id}`, duplicate: !inserted });
   });

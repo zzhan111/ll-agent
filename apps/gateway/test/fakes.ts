@@ -1,6 +1,21 @@
-import { createGatewayApp, GatewayDb, type GatewayConfig } from "../src/index.js";
+import {
+  createGatewayApp,
+  GatewayDb,
+  signDingTalkPayload,
+  signSentryPayload,
+  signWeComPayload,
+  type GatewayConfig,
+} from "../src/index.js";
 
-export const TOKENS = { internal: "int-tok", console: "con-tok", secret: "appr-secret", admin: "adm-tok" };
+export const TOKENS = {
+  internal: "int-tok",
+  console: "con-tok",
+  secret: "appr-secret",
+  admin: "adm-tok",
+  sentryWebhook: "sentry-webhook-sec",
+  dingtalkCallback: "dingtalk-callback-sec",
+  wecomCallback: "wecom-callback-sec",
+};
 export const URLS = {
   tech: "http://host-tech", finance: "http://host-finance", timer: "http://timer",
   proxyTech: "http://proxy-tech", proxyFinance: "http://proxy-finance",
@@ -59,7 +74,8 @@ export function setup(over: Partial<GatewayConfig> = {}) {
   const hosts = { tech: new FakeHost("tech"), finance: new FakeHost("finance") };
   const calls: Call[] = [];
   const timer = { down: false, clock: { ok: true, now: 1_700_000_000_000, realNow: 1_699_000_000_000, offsetMs: 3_600_000 } };
-  let t = 1_000;
+  let t = Date.now();
+  const clock = { now: () => t, advance: (ms: number) => (t += ms) };
   const fakeFetch = (async (input: any, init: RequestInit = {}) => {
     const url = new URL(String(input));
     const method = (init.method ?? "GET").toUpperCase();
@@ -91,12 +107,30 @@ export function setup(over: Partial<GatewayConfig> = {}) {
     timerUrl: URLS.timer,
     proxyUrls: { tech: URLS.proxyTech, finance: URLS.proxyFinance },
     adminToken: TOKENS.admin,
+    externalSecrets: {
+      sentry: TOKENS.sentryWebhook,
+      dingtalk: TOKENS.dingtalkCallback,
+      wecom: TOKENS.wecomCallback,
+    },
     clock: () => (t += 1),
     ...over,
   });
 
-  const post = (path: string, body: unknown, headers: Record<string, string> = {}) =>
-    app.request(path, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(body) });
+  const signHeaders = (path: string, raw: string): Record<string, string> => {
+    if (path.startsWith("/webhooks/sentry")) return signSentryPayload(TOKENS.sentryWebhook, raw, Math.floor(t / 1000));
+    if (path.startsWith("/im/dingtalk/")) return signDingTalkPayload(TOKENS.dingtalkCallback, raw, t);
+    if (path.startsWith("/im/wecom/")) return signWeComPayload(TOKENS.wecomCallback, raw, Math.floor(t / 1000), "nonce-1");
+    return {};
+  };
+
+  const post = (path: string, body: unknown, headers: Record<string, string> = {}) => {
+    const raw = JSON.stringify(body);
+    return app.request(path, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...signHeaders(path, raw), ...headers },
+      body: raw,
+    });
+  };
   const internal = (path: string, body: unknown) => post(path, body, { authorization: `Bearer ${TOKENS.internal}` });
   const api = (path: string, body?: unknown, headers: Record<string, string> = {}) =>
     body === undefined
@@ -121,5 +155,5 @@ export function setup(over: Partial<GatewayConfig> = {}) {
     });
   };
 
-  return { app, db, hosts, calls, timer, post, internal, api, hostEvents, pushApproval };
+  return { app, db, hosts, calls, timer, clock, post, internal, api, hostEvents, pushApproval };
 }

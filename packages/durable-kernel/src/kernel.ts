@@ -18,6 +18,8 @@ export interface KernelOptions {
   maxTurns?: number;
   /** Host mode: refuse APPROVED decisions that carry no Gateway-signed proof. */
   requireProof?: boolean;
+  /** Outbox PENDING expiration window in ms. Default 24 hours. */
+  outboxTtlMs?: number;
   clock?: () => number;
   newId?: () => string;
 }
@@ -45,6 +47,7 @@ export class Kernel {
       restartLimit: 2,
       maxTurns: 50,
       requireProof: false,
+      outboxTtlMs: 24 * 60 * 60_000,
       clock: Date.now,
       newId: randomUUID,
       // explicit `undefined` must not clobber defaults
@@ -142,6 +145,13 @@ export class Kernel {
     if (!ob) return { ok: false, error: "OUTBOX_NOT_FOUND" };
     if (ob.status !== "PENDING") return { ok: false, error: `OUTBOX_ALREADY_${ob.status}` };
     if (decision !== "APPROVED" && decision !== "REJECTED") return { ok: false, error: "BAD_DECISION" };
+    if (ob.expiresAt != null && this.o.clock() > ob.expiresAt) {
+      const resultSeq = s.append("tool_result", { ok: false, error: "OUTBOX_EXPIRED" }, ob.callId);
+      s.setOutbox(ob.id, "EXPIRED");
+      s.setEffect(ob.callId, "ERROR", resultSeq);
+      s.audit(actor ?? ev.source, "outbox.expired", { outboxId: ob.id });
+      return { ok: false, error: "OUTBOX_EXPIRED" };
+    }
 
     if (decision === "APPROVED" && this.o.requireProof && !proof) return { ok: false, error: "MISSING_APPROVAL_PROOF" };
     s.setOutbox(ob.id, decision, { by: actor, note, proof });
@@ -293,7 +303,7 @@ export class Kernel {
           callId: call.id, tool: tool.name, args: call.args, replay: tool.replay, risk: tool.risk,
           state: "PENDING_APPROVAL", attempts: 0, idempotencyKey: idem, intentSeq: seq,
         });
-        s.insertOutbox({ id: outboxId, callId: call.id, summary: this.summarize(tool, call.args) });
+        s.insertOutbox({ id: outboxId, callId: call.id, summary: this.summarize(tool, call.args), expiresAt: this.o.clock() + this.o.outboxTtlMs });
         s.audit("kernel", "outbox.created", { outboxId, tool: tool.name, callId: call.id });
       }, epoch);
       return;

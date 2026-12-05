@@ -36,6 +36,10 @@ export class TaskStore {
     this.db.pragma("foreign_keys = ON");
     this.db.pragma("busy_timeout = 5000");
     this.db.exec(SCHEMA_SQL);
+    const cols = this.db.prepare("PRAGMA table_info(outbox_records)").all() as { name: string }[];
+    if (!cols.some((c) => c.name === "expires_at")) {
+      this.db.exec("ALTER TABLE outbox_records ADD COLUMN expires_at INTEGER");
+    }
     if (init) {
       const ins = this.db.prepare("INSERT OR IGNORE INTO meta(key,value) VALUES (?,?)");
       this.tx(() => {
@@ -162,17 +166,17 @@ export class TaskStore {
   }
 
   // ---- outbox ----
-  insertOutbox(o: { id: string; callId: string; summary: string }) {
+  insertOutbox(o: { id: string; callId: string; summary: string; expiresAt?: number | null }) {
     this.db
-      .prepare("INSERT INTO outbox_records(id,call_id,summary,status,created_at) VALUES (?,?,?,'PENDING',?)")
-      .run(o.id, o.callId, o.summary, this.clock());
+      .prepare("INSERT INTO outbox_records(id,call_id,summary,status,expires_at,created_at) VALUES (?,?,?,'PENDING',?,?)")
+      .run(o.id, o.callId, o.summary, o.expiresAt ?? null, this.clock());
   }
   private outboxSelect = `SELECT o.*, e.tool, e.args, e.idempotency_key FROM outbox_records o JOIN effects e ON e.call_id=o.call_id`;
   private outboxRow(r: any): OutboxRow {
     return {
       id: r.id, callId: r.call_id, tool: r.tool, args: p(r.args), summary: r.summary, status: r.status,
       cardRef: r.card_ref, notifiedAt: r.notified_at, decidedBy: r.decided_by, decisionNote: r.decision_note, decisionProof: r.decision_proof,
-      decidedAt: r.decided_at, idempotencyKey: r.idempotency_key, createdAt: r.created_at,
+      decidedAt: r.decided_at, expiresAt: r.expires_at ?? null, idempotencyKey: r.idempotency_key, createdAt: r.created_at,
     };
   }
   getOutbox(id: string): OutboxRow | undefined {

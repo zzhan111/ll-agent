@@ -1,0 +1,222 @@
+{
+  "$comment": "架构不变量清单——唯一事实来源。type: static = .dependency-cruiser.cjs 中的规则名；symbol = scripts/cockpit/symbol-scan.mjs 的符号使用范围检查；test = 映射到已有 vitest 用例全名的子串（每个子串必须至少命中一个用例，命中的全部通过才算绿；一个都没命中算红：映射失效）；uncovered = 目前没有任何东西守着，如实列出。pnpm check:arch 跑 static+symbol；pnpm cockpit 全部跑。",
+  "invariants": [
+    {
+      "id": "S1",
+      "title": "域宿主只经 HTTP 调用服务，不 import 服务包",
+      "type": "static",
+      "rules": ["host-src-no-service-import"],
+      "description": "apps/domain-host/src 不得 import @ll/tool-proxy、@ll/gateway、@ll/timer-service（含 type-only）。domain-host 的 devDependencies 里有这三个包，供 test/ 在进程内拼装集成测试，所以规则只管 src/，不管 test/ 和 dev/。"
+    },
+    {
+      "id": "S2",
+      "title": "vault 只能被 tool-proxy 自己引用",
+      "type": "static",
+      "rules": ["vault-only-in-tool-proxy", "tool-proxy-pkg-only-in-tests"],
+      "description": "仓库里的 vault 是单文件 apps/tool-proxy/src/vault.ts（不是目录）。规则一禁止任何 tool-proxy 之外的文件深路径 import vault；由于 tool-proxy 入口 index.ts 用 `export *` 再导出了 Vault，规则二再禁止任何生产 src（tool-proxy 自身除外）import @ll/tool-proxy。例外：apps/domain-host/test/harness.ts 在进程内拼装 proxy，属于测试代码，允许。"
+    },
+    {
+      "id": "S3",
+      "title": "durable-kernel 不依赖任何 apps",
+      "type": "static",
+      "rules": ["kernel-no-apps"],
+      "description": "packages/durable-kernel（含 src 和 test）不得 import 任何 apps/* 或 @ll/<app> 包。"
+    },
+    {
+      "id": "S4",
+      "title": "console 不 import 任何服务端包",
+      "type": "static",
+      "rules": ["console-no-server-import"],
+      "description": "apps/console/src 不得 import packages/* 或任何服务端 app（含 type-only import）。实际核对：console 目前没有 import @ll/durable-kernel 的类型，而是在 src/types.ts 里手抄了一份（注释写明 \"keep these in sync by hand\"），所以规则可以连类型 import 一起禁。手抄类型与 kernel 的一致性没有任何检查。"
+    },
+    {
+      "id": "S5",
+      "title": "无循环依赖",
+      "type": "static",
+      "rules": ["no-circular"],
+      "description": "apps/ 与 packages/ 下所有模块之间不得有 import 环。"
+    },
+    {
+      "id": "Y1",
+      "title": "审批凭证只由 gateway 签发",
+      "type": "symbol",
+      "symbol": "approvalProof",
+      "module": "@ll/durable-kernel",
+      "modulePath": "packages/durable-kernel",
+      "roots": ["apps/*/src", "packages/*/src"],
+      "allowed": ["apps/gateway/src/", "packages/durable-kernel/"],
+      "description": "签发函数 approvalProof(secret, …)（packages/durable-kernel/src/approval.ts）只能在 gateway/src 和 kernel 里使用（导入、调用、引用、再导出都算）。扫描范围是所有包的 src/；测试文件不在范围内——apps/domain-host/test/harness.ts、apps/tool-proxy/test/proxy.test.ts 等为了模拟 gateway / 伪造凭证会调用它，这是有意的。注意：kernel 的 ToolContext 也有个同名字段 approvalProof，扫描器按「从 kernel 导入的绑定」识别，不会误报 ctx.approvalProof。"
+    },
+    {
+      "id": "Y2",
+      "title": "审批凭证只由 tool-proxy 验签",
+      "type": "symbol",
+      "symbol": "verifyApprovalProof",
+      "module": "@ll/durable-kernel",
+      "modulePath": "packages/durable-kernel",
+      "roots": ["apps/*/src", "packages/*/src"],
+      "allowed": ["apps/tool-proxy/src/", "packages/durable-kernel/"],
+      "description": "验签函数 verifyApprovalProof(secret, proof, …) 只能在 tool-proxy/src 和 kernel 里使用。扫描范围同 Y1；apps/gateway/test/gateway.test.ts 用它断言签出的凭证正确，属于测试，不在范围内。"
+    },
+    {
+      "id": "T1",
+      "title": "宿主带业务密钥时拒绝启动",
+      "type": "test",
+      "tests": [
+        { "package": "@ll/domain-host", "match": "the host refuses to boot with business secrets" }
+      ],
+      "description": "apps/domain-host/src/config.ts 的 assertNoBusinessSecrets：环境里出现 APPROVAL_SECRET / ADMIN_TOKEN / GIT_TOKEN / VAULT_* 等即拒绝启动。"
+    },
+    {
+      "id": "T2",
+      "title": "宿主绕不过审批闸门",
+      "type": "test",
+      "tests": [
+        { "package": "@ll/domain-host", "match": "cannot bypass the gate" },
+        { "package": "@ll/tool-proxy", "match": "no proof -> 403 APPROVAL_REQUIRED" },
+        { "package": "@ll/tool-proxy", "match": "proof for different args / other outbox / other domain secret -> 403 APPROVAL_INVALID" },
+        { "package": "@ll/durable-kernel", "match": "requireProof: APPROVED without proof is refused" }
+      ],
+      "description": "写工具没有 / 伪造 / 错配的 approvalProof 时，tool-proxy 返回 403，世界里什么都不发生。"
+    },
+    {
+      "id": "T3",
+      "title": "财务域没有代码执行工具",
+      "type": "test",
+      "tests": [
+        { "package": "@ll/domain-host", "match": "finance toolset has no code-exec tool" },
+        { "package": "@ll/tool-proxy", "match": "finance has no shell/exec tool at all" },
+        { "package": "@ll/durable-kernel", "match": "finance-style registry forbids exec-tagged tools" }
+      ],
+      "description": "宿主侧工具集、proxy 侧工具表、kernel 注册表三层都拒绝给 finance 域 exec 类工具；tech / finance 写工具不相交。"
+    },
+    {
+      "id": "T4",
+      "title": "两域任务文件分目录存放",
+      "type": "test",
+      "tests": [
+        { "package": "@ll/domain-host", "match": "task files of the two domains live in separate directories" },
+        { "package": "@ll/durable-kernel", "match": "one task = one file under data/<domain>/; ids cannot escape the directory" }
+      ],
+      "description": "tech / finance 的任务 SQLite 文件分别落在 data/tech/、data/finance/，任务 id 不能逃出目录。"
+    },
+    {
+      "id": "T5",
+      "title": "host token 是宿主出示给 proxy 的唯一凭证",
+      "type": "test",
+      "tests": [
+        { "package": "@ll/domain-host", "match": "host token is the only credential" }
+      ],
+      "description": "宿主调 tool-proxy 时只带自己的 host token（加上审批得来的 proof），不带任何业务密钥。"
+    },
+    {
+      "id": "T6",
+      "title": "写工具不能注册为可自动重放（safe+write 报错）",
+      "type": "test",
+      "tests": [
+        { "package": "@ll/durable-kernel", "match": "rejects replay:safe + risk:write" },
+        { "package": "@ll/durable-kernel", "match": "defaults to replay:unsafe and risk:write (fail closed)" }
+      ],
+      "description": "kernel ToolRegistry：replay 默认 unsafe、risk 默认 write（失败即关闭）；replay:safe 与 risk:write 同时声明直接报错。"
+    },
+    {
+      "id": "T7",
+      "title": "崩溃重放策略：只重放 safe，unsafe 永不重跑",
+      "type": "test",
+      "tests": [
+        { "package": "@ll/durable-kernel", "match": "replay:safe tool is re-run automatically after a crash" },
+        { "package": "@ll/durable-kernel", "match": "replay:unsafe tool is NEVER re-run; model is told INTERRUPTED" },
+        { "package": "@ll/durable-kernel", "match": "safe tool stops being auto-replayed once restartLimit is exhausted" },
+        { "package": "@ll/durable-kernel", "match": "crash while executing an approved write: not re-run" }
+      ],
+      "description": "真实 SIGKILL 子进程测试：safe 工具崩溃后自动重跑且有次数上限；unsafe 工具和已批准的写操作崩溃后绝不重跑，模型被告知 INTERRUPTED。"
+    },
+    {
+      "id": "T8",
+      "title": "审批凭证绑定 域+任务+outbox+工具+参数",
+      "type": "test",
+      "tests": [
+        { "package": "@ll/durable-kernel", "match": "canonicalJson ignores key order; proof binds tool+args+outbox" },
+        { "package": "@ll/gateway", "match": "DingTalk approve mints a proof bound to exactly the stored tool/args" },
+        { "package": "@ll/tool-proxy", "match": "finance proof cannot be replayed against tech" }
+      ],
+      "description": "gateway 用卡片推送时存下的 tool/args 签发；换参数、换 outbox、跨域重放都验不过。"
+    },
+    {
+      "id": "T9",
+      "title": "vault 密钥不出 proxy",
+      "type": "test",
+      "tests": [
+        { "package": "@ll/tool-proxy", "match": "secrets never leave the proxy" }
+      ],
+      "description": "tool-proxy 在响应里发现 vault 中任一密钥值就替换为 SECRET_LEAK_BLOCKED。"
+    },
+    {
+      "id": "T10",
+      "title": "入站请求按 requestId 幂等",
+      "type": "test",
+      "tests": [
+        { "package": "@ll/gateway", "match": "duplicate requestId replays the stored response" },
+        { "package": "@ll/durable-kernel", "match": "duplicate requestId returns stored result and does not re-trigger the agent" },
+        { "package": "@ll/tool-proxy", "match": "same key twice => one effect" }
+      ],
+      "description": "gateway、kernel、tool-proxy 三处去重，重复请求不重复触发 agent / 不重复产生副作用。"
+    },
+    {
+      "id": "T11",
+      "title": "审计日志是防篡改哈希链",
+      "type": "test",
+      "tests": [
+        { "package": "@ll/durable-kernel", "match": "audit log is a hash chain; tampering is detected" },
+        { "package": "@ll/durable-kernel", "match": "transcript is append-only" }
+      ],
+      "description": "transcript 只追加（触发器拦 UPDATE/DELETE），审计日志哈希链被改动可检出。"
+    },
+    {
+      "id": "T12",
+      "title": "钉钉 / 企微 / Sentry 外部入口原始字节流 HMAC 验签（默认失败关闭）",
+      "type": "test",
+      "tests": [
+        { "package": "@ll/gateway", "match": "fail-closed 401 when external webhook secrets are unconfigured" },
+        { "package": "@ll/gateway", "match": "Sentry raw-body HMAC: rejects missing, wrong, tampered-byte, and expired timestamps; accepts valid" },
+        { "package": "@ll/gateway", "match": "DingTalk message & card-callback HMAC: rejects missing, wrong, tampered, expired; accepts valid" },
+        { "package": "@ll/gateway", "match": "WeCom message & card-callback HMAC: rejects missing, wrong, tampered, expired; accepts valid" }
+      ],
+      "description": "原 U1 闭环：apps/gateway/src/signatures.ts 在 JSON 解析前对原始请求体字节流做 timingSafeEqual HMAC 验签与时间窗校验；未配置密钥默认返回 401（fail-closed）。"
+    },
+    {
+      "id": "T13",
+      "title": "审批超时与短效 ApprovalProof v2（含 TTL 与产物哈希绑定）",
+      "type": "test",
+      "tests": [
+        { "package": "@ll/durable-kernel", "match": "approval proof expires after TTL and binds optional artifactHash" },
+        { "package": "@ll/durable-kernel", "match": "expired pending outbox refuses late approval with OUTBOX_EXPIRED" },
+        { "package": "@ll/gateway", "match": "expired PENDING approval is marked EXPIRED (410) and mints no proof" },
+        { "package": "@ll/tool-proxy", "match": "expired approval proof -> 403 APPROVAL_EXPIRED; tampered candidateSha -> 403 APPROVAL_INVALID" }
+      ],
+      "description": "原 U2 闭环：PENDING outbox 带 expiresAt（默认 24h）超时拒绝审批；approvalProof 升级为 v2.<expiresAt>.<hmac>（默认 5min TTL + 可选 artifactHash/candidateSha 绑定），tool-proxy 独立校验证过期返回 403 APPROVAL_EXPIRED。"
+    },
+    {
+      "id": "T14",
+      "title": "console 运行时只调白名单 gateway（含单元测试覆盖）",
+      "type": "test",
+      "tests": [
+        { "package": "@ll/console", "match": "accepts default loopback and configured intranet gateway origins" },
+        { "package": "@ll/console", "match": "rejects untrusted origins, direct proxy/host URLs, and non-http protocols" },
+        { "package": "@ll/console", "match": "runtime api calls only fetch GATEWAY_URL /api/* endpoints" }
+      ],
+      "description": "原 U3 闭环：apps/console/src/api.ts 启动期通过 assertAllowedGatewayOrigin 校验 VITE_GATEWAY_URL（只允许环回或 VITE_ALLOWED_GATEWAY_ORIGINS 白名单），并补齐 @ll/console vitest 用例。"
+    },
+    {
+      "id": "T15",
+      "title": "宿主只能调本域 proxy（HKDF 域绑定 token + 跨域拒止）",
+      "type": "test",
+      "tests": [
+        { "package": "@ll/durable-kernel", "match": "deriveDomainHostToken derives distinct deterministic domain-bound tokens" },
+        { "package": "@ll/tool-proxy", "match": "cross-domain host tokens are rejected" },
+        { "package": "@ll/domain-host", "match": "the host refuses to boot with business secrets in its environment" }
+      ],
+      "description": "原 U4 闭环：支持由 HOST_TOKEN_MASTER_SECRET 经 HKDF 派生域绑定 token（llht_<domain>_<hex>），proxy 显式拒绝跨域 token（403 DOMAIN_TOKEN_MISMATCH / 401），host 启动期严禁持有 master secret。"
+    }
+  ]
+}
