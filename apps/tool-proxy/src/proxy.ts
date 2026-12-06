@@ -122,8 +122,11 @@ export function createProxyApp(cfg: ProxyConfig) {
         }
         if (row.args_hash !== argsHash || row.tool !== name) return { kind: "mismatch" as const };
         if (row.status !== "IN_FLIGHT") return { kind: "replay" as const, row };
+        // Reentrant tools dedupe on the key themselves (sandbox_jobs), so a concurrent call joins that.
+        if (tool.reentrant) return { kind: "run" as const };
         if (t - row.started_at > inflightTimeout) {
-          // dead attempt; re-execute — downstream dedupes on the same key (world_effects.idem_key UNIQUE)
+          // dead attempt; re-execute — fixture writes dedupe on world_effects.idem_key, live external writes
+          // go through externalOnce (replay or 409 OUTCOME_UNKNOWN, never a blind second send)
           cfg.db.db.prepare("UPDATE idem SET started_at=? WHERE key=?").run(t, key);
           return { kind: "run" as const };
         }

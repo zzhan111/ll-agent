@@ -38,6 +38,9 @@ export class ProxyDb {
         started_at INTEGER NOT NULL,
         finished_at INTEGER
       );
+      CREATE TABLE IF NOT EXISTS external_intents (
+        idem_key TEXT PRIMARY KEY, started_at INTEGER NOT NULL
+      );
     `);
   }
   close() { this.db.close(); }
@@ -63,14 +66,21 @@ export class ProxyDb {
   getSandboxJob(idemKey: string): any | undefined {
     return this.db.prepare("SELECT * FROM sandbox_jobs WHERE idem_key=?").get(idemKey);
   }
-  insertSandboxJob(j: { idemKey: string; taskId: string; containerId?: string | null; startedAt: number }) {
+  insertSandboxJob(j: { idemKey: string; taskId: string; containerId: string; startedAt: number }) {
     this.db
       .prepare(
         `INSERT OR IGNORE INTO sandbox_jobs(idem_key,task_id,status,container_id,launch_count,started_at)
          VALUES (?,?,'RUNNING',?,1,?)`,
       )
-      .run(j.idemKey, j.taskId, j.containerId ?? null, j.startedAt);
+      .run(j.idemKey, j.taskId, j.containerId, j.startedAt);
   }
+  /** The container a crashed attempt started is gone: record the explicit second launch. */
+  relaunchSandboxJob(idemKey: string, startedAt: number) {
+    this.db
+      .prepare("UPDATE sandbox_jobs SET status='RUNNING', launch_count=launch_count+1, started_at=?, finished_at=NULL WHERE idem_key=?")
+      .run(startedAt, idemKey);
+  }
+  /** Diagnostic columns are only ever filled in, never wiped (COALESCE). */
   finishSandboxJob(
     idemKey: string,
     d: {
@@ -86,7 +96,8 @@ export class ProxyDb {
     this.db
       .prepare(
         `UPDATE sandbox_jobs
-         SET status=?, container_id=COALESCE(?,container_id), candidate_sha=?, changed_files=?, checks_json=?, result_json=?, finished_at=?
+         SET status=?, container_id=COALESCE(?,container_id), candidate_sha=COALESCE(?,candidate_sha),
+             changed_files=COALESCE(?,changed_files), checks_json=COALESCE(?,checks_json), result_json=COALESCE(?,result_json), finished_at=?
          WHERE idem_key=?`,
       )
       .run(
@@ -99,5 +110,35 @@ export class ProxyDb {
         d.finishedAt,
         idemKey,
       );
+  }
+  /** Marks a still-RUNNING job FAILED with its error; a row already finished (e.g. by the check fuse) is left as is. */
+  failRunningSandboxJob(idemKey: string, error: { code: string; message: string; status: number }, finishedAt: number) {
+    this.db
+      .prepare("UPDATE sandbox_jobs SET status='FAILED', result_json=?, finished_at=? WHERE idem_key=? AND status='RUNNING'")
+      .run(JSON.stringify(error), finishedAt, idemKey);
+  }
+
+  /** The world effect already recorded under this key, if any. */
+  effect(key: string): { id: number; payload: any } | undefined {
+    const r = this.db.prepare("SELECT id, payload FROM world_effects WHERE idem_key=?").get(key) as any;
+    return r ? { id: r.id, payload: JSON.parse(r.payload) } : undefined;
+  }
+
+  /**
+   * Guard for a live external write: "done" (effect already recorded — return it, do not call out again),
+   * "unknown" (an earlier attempt started the call and died before recording — the outcome must be
+   * verified by a human / read tool, never blindly re-sent) or "fresh" (intent recorded, go ahead).
+   */
+  beginExternal(key: string, now: number): { kind: "done"; effect: { id: number; payload: any } } | { kind: "unknown" } | { kind: "fresh" } {
+    return this.db.transaction(() => {
+      const done = this.effect(key);
+      if (done) return { kind: "done" as const, effect: done };
+      const r = this.db.prepare("INSERT OR IGNORE INTO external_intents(idem_key, started_at) VALUES (?,?)").run(key, now);
+      return r.changes === 1 ? { kind: "fresh" as const } : { kind: "unknown" as const };
+    }).immediate();
+  }
+  /** The external system definitively refused the call: a retry may send it again. */
+  abandonExternal(key: string) {
+    this.db.prepare("DELETE FROM external_intents WHERE idem_key=?").run(key);
   }
 }

@@ -6,3 +6,4 @@ export * from "./sandbox.js";
 export * from "./gitee.js";
 export * from "./finance-ledger.js";
 export * from "./dingtalk-outbound.js";
+export * from "./config.js";

@@ -14,7 +14,7 @@ export interface GiteeAdapter {
     now: number;
     token: string;
     world: ProxyDb;
-  }): Promise<{ number: number; url: string; candidateSha?: string }>;
+  }): Promise<{ number: number; url: string; candidateSha?: string; headSha?: string; headShaMatches?: boolean }>;
   mergePullRequest(o: {
     prNumber: number;
     candidateSha: string;
@@ -36,6 +36,7 @@ export function createFixtureGiteeAdapter(): GiteeAdapter {
           title: e.payload.title,
           branch: e.payload.branch,
           url: e.payload.url,
+          headSha: e.payload.headSha ?? e.payload.candidateSha,
           candidateSha: e.payload.candidateSha,
         })),
       };
@@ -65,6 +66,10 @@ export function createFixtureGiteeAdapter(): GiteeAdapter {
         .world()
         .find((e: any) => e.system === "git" && e.kind === "pull_request" && Number(e.payload.number) === Number(prNumber));
       if (!pr) throw new ToolError("NOT_FOUND", `no such PR #${prNumber}`, 404);
+      const merged = world
+        .world()
+        .some((e: any) => e.system === "git" && e.kind === "merge" && Number(e.payload.prNumber) === Number(prNumber) && e.idem_key !== idemKey);
+      if (merged) throw new ToolError("PR_NOT_OPEN", `PR #${prNumber} is already merged`, 409);
       if (pr.payload.candidateSha && pr.payload.candidateSha !== candidateSha) {
         throw new ToolError(
           "HEAD_SHA_MISMATCH",
@@ -83,16 +88,19 @@ export function createLiveGiteeAdapter(opts: {
   repo: string;
   apiBase?: string;
   fetch?: typeof fetch;
+  timeoutMs?: number;
 }): GiteeAdapter {
   const apiBase = (opts.apiBase ?? "https://gitee.com/api/v5").replace(/\/+$/, "");
   const doFetch = opts.fetch ?? fetch;
   const repoUrl = `${apiBase}/repos/${encodeURIComponent(opts.owner)}/${encodeURIComponent(opts.repo)}`;
+  const timeoutMs = opts.timeoutMs ?? 15_000;
+  const call = (url: string, init: RequestInit = {}) => doFetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
 
   return {
     async listPullRequests({ branch, token }) {
       const q = new URLSearchParams({ state: "open" });
       if (branch) q.set("head", branch);
-      const r = await doFetch(`${repoUrl}/pulls?${q.toString()}`, {
+      const r = await call(`${repoUrl}/pulls?${q.toString()}`, {
         headers: token ? { authorization: `Bearer ${token}` } : {},
       });
       if (!r.ok) throw new ToolError("GITEE_ERROR", `gitee list PRs failed (${r.status})`, 502);
@@ -104,11 +112,12 @@ export function createLiveGiteeAdapter(opts: {
           branch: p.head?.ref ?? p.head?.label,
           url: p.html_url,
           headSha: p.head?.sha,
+          candidateSha: p.head?.sha,
         })),
       };
     },
     async createPullRequest({ title, branch, base, body, candidateSha, idemKey, now, token, world }) {
-      const r = await doFetch(`${repoUrl}/pulls`, {
+      const r = await call(`${repoUrl}/pulls`, {
         method: "POST",
         headers: {
           "content-type": "application/json",
@@ -127,17 +136,22 @@ export function createLiveGiteeAdapter(opts: {
       }
       const number = Number(data.number);
       const url = String(data.html_url ?? `https://gitee.com/${opts.owner}/${opts.repo}/pulls/${number}`);
-      world.record(idemKey, "git", "pull_request", { number, title, branch, url, candidateSha: candidateSha ?? data.head?.sha }, now);
-      return { number, url, candidateSha: candidateSha ?? data.head?.sha };
+      // Report the remote head as is; never paper over it with the approved SHA (the merge gate compares them).
+      const headSha = typeof data.head?.sha === "string" ? data.head.sha : undefined;
+      const headShaMatches = !candidateSha || !headSha || headSha === candidateSha;
+      const result = { number, url, ...(candidateSha ? { candidateSha } : {}), ...(headSha ? { headSha } : {}), headShaMatches };
+      world.record(idemKey, "git", "pull_request", { title, branch, ...result }, now);
+      return result;
     },
     async mergePullRequest({ prNumber, candidateSha, mergeMethod, idemKey, now, token, world }) {
-      const getRes = await doFetch(`${repoUrl}/pulls/${encodeURIComponent(String(prNumber))}`, {
+      const getRes = await call(`${repoUrl}/pulls/${encodeURIComponent(String(prNumber))}`, {
         headers: { authorization: `Bearer ${token}` },
       });
       const pr = (await getRes.json().catch(() => ({}))) as any;
       if (!getRes.ok) {
         throw new ToolError("GITEE_ERROR", `gitee get PR #${prNumber} failed (${getRes.status})`, getRes.status === 404 ? 404 : 502);
       }
+      if (pr.state !== "open") throw new ToolError("PR_NOT_OPEN", `PR #${prNumber} is ${String(pr.state)}, not open`, 409);
       const currentHead = pr.head?.sha;
       if (!currentHead || currentHead !== candidateSha) {
         throw new ToolError(
@@ -146,7 +160,7 @@ export function createLiveGiteeAdapter(opts: {
           409,
         );
       }
-      const mergeRes = await doFetch(`${repoUrl}/pulls/${encodeURIComponent(String(prNumber))}/merge`, {
+      const mergeRes = await call(`${repoUrl}/pulls/${encodeURIComponent(String(prNumber))}/merge`, {
         method: "PUT",
         headers: {
           "content-type": "application/json",

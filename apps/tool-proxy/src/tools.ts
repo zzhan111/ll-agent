@@ -34,8 +34,41 @@ export interface ProxyTool {
   /** Names of required string args; anything else is passed through. */
   required: string[];
   tags?: string[];
+  /**
+   * The handler dedupes concurrent/retried calls on the Idempotency-Key itself (sandbox_jobs), so the proxy
+   * hands an IN_FLIGHT key straight to it instead of answering 409 until the in-flight timeout passes.
+   */
+  reentrant?: boolean;
   handler(args: any, ctx: HandlerCtx): Promise<unknown> | unknown;
 }
+
+/** One runner per proxy DB, so its in-process dedupe map is shared across requests. */
+const defaultRunners = new WeakMap<ProxyDb, SandboxRunner>();
+
+/**
+ * Wraps a live external write. A key whose effect is recorded replays it without calling out; a key whose
+ * earlier attempt died mid-call answers 409 OUTCOME_UNKNOWN (verify with a read tool), never a second send.
+ */
+async function externalOnce<T>(c: HandlerCtx, fromEffect: (payload: any, id: number) => T, call: () => Promise<T>): Promise<T> {
+  const key = c.idempotencyKey!;
+  const g = c.world.beginExternal(key, c.now);
+  if (g.kind === "done") return fromEffect(g.effect.payload, g.effect.id);
+  if (g.kind === "unknown")
+    throw new ToolError("OUTCOME_UNKNOWN", "an earlier attempt with this key may have reached the external system; verify before retrying", 409);
+  try {
+    return await call();
+  } catch (e) {
+    if (e instanceof ToolError) c.world.abandonExternal(key); // definitive refusal: nothing was written outside
+    throw e;
+  }
+}
+
+const positiveInt = (v: unknown, name: string): number => {
+  const n = Number(v);
+  if (!Number.isSafeInteger(n) || n <= 0) throw new ToolError("BAD_ARGS", `${name} must be a positive integer`, 400);
+  return n;
+};
+const MERGE_METHODS = ["merge", "squash", "rebase"];
 
 const need = (cond: unknown, code: string, msg: string, status = 400) => {
   if (!cond) throw new ToolError(code, msg, status);
@@ -74,16 +107,17 @@ export const TECH_TOOLS: ProxyTool[] = [
     name: "git_list_prs", domain: "tech", risk: "read", required: [],
     handler: async (a, c) => {
       const gitee = c.gitee ?? createFixtureGiteeAdapter();
-      const token = a.branch || c.gitee ? c.vault.get("GIT_TOKEN") : undefined;
+      const token = c.gitee ? c.vault.get("GIT_TOKEN") : undefined;
       return gitee.listPullRequests({ branch: a.branch, token, world: c.world });
     },
   },
   {
-    name: "sandbox_run_blueprint", domain: "tech", risk: "read", tags: ["exec", "code"], required: ["task_prompt", "owned_paths"],
+    name: "sandbox_run_blueprint", domain: "tech", risk: "read", tags: ["exec", "code"], required: ["task_prompt", "owned_paths"], reentrant: true,
     handler: async (a, c) => {
       need(c.idempotencyKey, "IDEMPOTENCY_REQUIRED", "sandbox_run_blueprint needs an Idempotency-Key");
       need(Array.isArray(a.owned_paths) && a.owned_paths.length > 0, "BAD_ARGS", "owned_paths must be a non-empty array");
-      const runner = c.sandbox ?? new SandboxRunner({ db: c.world, clock: () => c.now });
+      let runner = c.sandbox ?? defaultRunners.get(c.world);
+      if (!runner) defaultRunners.set(c.world, (runner = new SandboxRunner({ db: c.world })));
       return runner.runBlueprint({
         taskId: c.taskId,
         idemKey: c.idempotencyKey!,
@@ -100,7 +134,7 @@ export const TECH_TOOLS: ProxyTool[] = [
       const token = c.vault.get("GIT_TOKEN"); // the proxy authenticates; the host never sees the token
       need(c.idempotencyKey, "IDEMPOTENCY_REQUIRED", "git_create_pr needs an Idempotency-Key");
       const gitee = c.gitee ?? createFixtureGiteeAdapter();
-      return gitee.createPullRequest({
+      const create = () => gitee.createPullRequest({
         title: String(a.title),
         branch: String(a.branch),
         base: a.base ? String(a.base) : undefined,
@@ -112,6 +146,8 @@ export const TECH_TOOLS: ProxyTool[] = [
         token,
         world: c.world,
       });
+      if (!c.gitee) return create();
+      return externalOnce(c, (p) => ({ number: p.number, url: p.url, candidateSha: p.candidateSha, headSha: p.headSha, headShaMatches: p.headShaMatches }), create);
     },
   },
   {
@@ -119,16 +155,21 @@ export const TECH_TOOLS: ProxyTool[] = [
     handler: async (a, c) => {
       const token = c.vault.get("GIT_TOKEN");
       need(c.idempotencyKey, "IDEMPOTENCY_REQUIRED", "git_merge_pr needs an Idempotency-Key");
+      const prNumber = positiveInt(a.pr_number, "pr_number");
+      const mergeMethod = a.merge_method ? String(a.merge_method) : undefined;
+      need(!mergeMethod || MERGE_METHODS.includes(mergeMethod), "BAD_ARGS", `merge_method must be one of ${MERGE_METHODS.join("|")}`);
       const gitee = c.gitee ?? createFixtureGiteeAdapter();
-      return gitee.mergePullRequest({
-        prNumber: Number(a.pr_number),
+      const merge = () => gitee.mergePullRequest({
+        prNumber,
         candidateSha: String(a.candidateSha),
-        mergeMethod: a.merge_method ? String(a.merge_method) : undefined,
+        mergeMethod,
         idemKey: c.idempotencyKey!,
         now: c.now,
         token,
         world: c.world,
       });
+      if (!c.gitee) return merge();
+      return externalOnce(c, (p) => ({ merged: true, prNumber: p.prNumber, candidateSha: p.candidateSha }), merge);
     },
   },
 ];
@@ -137,7 +178,7 @@ export const FINANCE_TOOLS: ProxyTool[] = [
   {
     name: "get_purchase_order", domain: "finance", risk: "read", required: ["po_id"],
     handler: (a, c) => {
-      c.vault.get("ERP_API_KEY");
+      if (!c.financeLedger) c.vault.get("ERP_API_KEY"); // the local CSV ledger needs no ERP credential
       const ledger = c.financeLedger ?? createFixtureFinanceLedger();
       const po = ledger.getPurchaseOrder(String(a.po_id));
       need(po, "NOT_FOUND", `no such purchase order: ${a.po_id}`, 404);
@@ -188,20 +229,24 @@ export const FINANCE_TOOLS: ProxyTool[] = [
     handler: async (a, c) => {
       const appSecret = c.vault.get("DINGTALK_APP_SECRET");
       need(c.idempotencyKey, "IDEMPOTENCY_REQUIRED", "dingtalk_send_message needs an Idempotency-Key");
-      let externalId: string | undefined;
-      if (c.dingtalkSender) {
-        const appKey = c.vault.get("DINGTALK_APP_KEY");
-        const sent = await c.dingtalkSender.send({ to: String(a.to), text: String(a.text), appKey, appSecret });
-        externalId = sent.messageId;
-      }
-      const r = c.world.record(
-        c.idempotencyKey!,
-        "dingtalk",
-        "message",
-        { to: a.to, text: a.text, ...(externalId ? { externalId } : {}) },
-        c.now,
-      );
-      return { message_id: externalId ?? `msg_${r.id}`, to: a.to };
+      const send = async () => {
+        let externalId: string | undefined;
+        if (c.dingtalkSender) {
+          const appKey = c.vault.get("DINGTALK_APP_KEY");
+          const sent = await c.dingtalkSender.send({ to: String(a.to), text: String(a.text), appKey, appSecret });
+          externalId = sent.messageId;
+        }
+        const r = c.world.record(
+          c.idempotencyKey!,
+          "dingtalk",
+          "message",
+          { to: a.to, text: a.text, ...(externalId ? { externalId } : {}) },
+          c.now,
+        );
+        return { message_id: externalId ?? `msg_${r.id}`, to: a.to };
+      };
+      if (!c.dingtalkSender) return send();
+      return externalOnce(c, (p, id) => ({ message_id: p.externalId ?? `msg_${id}`, to: p.to }), send);
     },
   },
   {

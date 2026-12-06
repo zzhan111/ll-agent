@@ -194,7 +194,7 @@ describe("Gitee live adapter & anti-TOCTOU merge gate (T19)", () => {
           return new Response(JSON.stringify({ number: 12, html_url: "https://gitee.internal/acme/shop/pulls/12", head: { sha: currentHeadSha } }), { status: 201 });
         }
         if (method === "GET" && String(url).endsWith("/pulls/12")) {
-          return new Response(JSON.stringify({ number: 12, head: { sha: currentHeadSha } }), { status: 200 });
+          return new Response(JSON.stringify({ number: 12, state: "open", head: { sha: currentHeadSha } }), { status: 200 });
         }
         if (method === "PUT" && String(url).endsWith("/pulls/12/merge")) {
           return new Response(JSON.stringify({ merged: true }), { status: 200 });

@@ -20,13 +20,17 @@ export class Vault {
           },
     );
   }
-  static fromEnv(domain: "tech" | "finance", env: Record<string, string | undefined>): Vault {
+  /**
+   * Secrets from the environment. A mock value fills a gap only for keys listed in `mockFallback` (keys whose
+   * integration runs in fixture mode); a live integration's missing secret stays missing and `get` fails closed.
+   */
+  static fromEnv(domain: "tech" | "finance", env: Record<string, string | undefined>, o: { mockFallback?: string[] } = {}): Vault {
     const base = Vault.mock(domain);
     const keys = domain === "tech" ? ["GIT_TOKEN", "SENTRY_TOKEN"] : ["ERP_API_KEY", "DINGTALK_APP_SECRET", "DINGTALK_APP_KEY"];
     const merged: Record<string, string> = {};
     for (const k of keys) {
       if (env[k]) merged[k] = env[k]!;
-      else if (base.secrets[k]) merged[k] = base.secrets[k];
+      else if (o.mockFallback?.includes(k) && base.secrets[k]) merged[k] = base.secrets[k];
     }
     return new Vault(merged);
   }
