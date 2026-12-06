@@ -1,3 +1,7 @@
+import Database from "better-sqlite3";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   createGatewayRuntime,
@@ -427,5 +431,59 @@ describe("inbox lanes, keys and dead letters (R3-B2)", () => {
       t = next;
     }
     expect(delays).toEqual([1_000, 2_000, 4_000, 5_000, 5_000]);
+  });
+
+  it("a backlog in one busy group does not hide a card callback queued behind it (R4-M2)", async () => {
+    const db = new GatewayDb(":memory:");
+    let release!: () => void;
+    const slow = new Promise<{ status: number; body: any }>((r) => (release = () => r({ status: 200, body: {} })));
+    const seen: string[] = [];
+    const inbox = createInboxWorker({ db, log: () => {}, handle: async (kind, p) => (seen.push(kind === "dingtalk.bot" ? p.msgId : "card"), kind === "dingtalk.bot" ? slow : { status: 200, body: {} }) });
+    for (let i = 0; i < 450; i++) inbox.accept("dingtalk.bot", { msgId: `m${i}`, conversationId: "busy" }, null);
+    inbox.accept("dingtalk.card", { outTrackId: "ob-1", userId: "u", callbackId: "cb" }, null);
+    const drained = inbox.drain();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(seen).toEqual(["m0", "card"]);
+    release();
+    await drained;
+  });
+
+  it("an old inbox table without DEAD is migrated, and a DEAD item can be replayed (R4-M2)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gw-mig-"));
+    const file = join(dir, "g.sqlite");
+    const old = new Database(file);
+    old.exec(`CREATE TABLE inbox (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, dedupe_key TEXT NOT NULL UNIQUE, payload TEXT NOT NULL,
+      frame_id TEXT, status TEXT NOT NULL CHECK (status IN ('PENDING','DONE')), attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL,
+      last_status INTEGER, last_error TEXT, created_at INTEGER NOT NULL, done_at INTEGER)`);
+    old.prepare("INSERT INTO inbox(kind,dedupe_key,payload,status,next_at,created_at) VALUES ('dingtalk.bot','k','{\"msgId\":\"k\"}','PENDING',0,0)").run();
+    old.close();
+    const db = new GatewayDb(file);
+    const inbox = createInboxWorker({ db, log: () => {}, maxAttempts: 1, handle: async () => ({ status: 502, body: {} }) });
+    await inbox.drain();
+    const [item] = db.listInbox();
+    expect(item).toMatchObject({ status: "DEAD", dedupeKey: "k" });
+    expect(db.retryInboxNow(item!.id, 5)).toBe(true);
+    expect(db.listInbox()[0]).toMatchObject({ status: "PENDING", attempts: 0, nextAt: 5 });
+    db.close();
+    rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+  });
+});
+
+describe("decision retries across approval expiry (R4-M2)", () => {
+  it("a decision whose first delivery timed out still reaches the host after the approval expired", async () => {
+    const { runtime, hosts, db } = setupRuntime({ approvers: { tech: ["lead"], finance: ["lead"] }, hostEventTimeoutMs: 50 });
+    hosts.finance.tasks.set("ap-1", { template: "ap-reconciler", events: [] });
+    db.insertApproval({ outboxId: "ob-x", domain: "finance", taskId: "ap-1", tool: "send_vendor_email", args: {}, summary: "", card: {}, createdAt: 1, expiresAt: Date.now() + 1e9, machine: null } as any);
+    const card = { outTrackId: "ob-x", userId: "lead", callbackId: "cb-x", content: JSON.stringify({ cardPrivateData: { params: { action: "approve" } } }) };
+    hosts.finance.mode = "throw";
+    expect((await runtime.handleDingTalkStreamCard(card, "f1")).status).toBeGreaterThanOrEqual(500);
+    hosts.finance.mode = "ok";
+    db.db.prepare("UPDATE approvals SET expires_at=1 WHERE outbox_id='ob-x'").run(); // expired before the retry
+    const r = await runtime.handleDingTalkStreamCard(card, "f2");
+    expect(r.status).toBe(200);
+    expect(db.getApproval("ob-x")!.status).toBe("APPROVED");
+    // a fresh decision on an expired approval is still refused
+    db.insertApproval({ outboxId: "ob-y", domain: "finance", taskId: "ap-1", tool: "t", args: {}, summary: "", card: {}, createdAt: 1, expiresAt: 1, machine: null } as any);
+    expect((await runtime.handleDingTalkStreamCard({ ...card, outTrackId: "ob-y", callbackId: "cb-y" }, "f3")).status).toBe(410);
   });
 });

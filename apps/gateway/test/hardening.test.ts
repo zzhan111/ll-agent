@@ -98,7 +98,7 @@ describe("live approval card delivery (B5, M6)", () => {
   it("a card whose delivery failed is re-pushed by the gateway itself, without a kernel retry (R3-M7)", async () => {
     let fail = true;
     const targets: string[] = [];
-    const { pushApproval, db, runtime } = setup({
+    const { pushApproval, db, runtime, clock, api } = setup({
       approvalTargets: { finance: "cid-fin-approvals" },
       log: () => {},
       cardTransport: {
@@ -112,11 +112,51 @@ describe("live approval card delivery (B5, M6)", () => {
     });
     expect((await pushApproval()).status).toBe(502);
     expect(await runtime.redeliverPendingCards()).toEqual({ delivered: 0, failed: 1 });
-    fail = false; // operator fixed the template and restarted
+    expect(await runtime.redeliverPendingCards()).toEqual({ delivered: 0, failed: 0 }); // backing off (1 min)
+    fail = false; // operator fixed the template
+    clock.advance(61_000);
     expect(await runtime.redeliverPendingCards()).toEqual({ delivered: 1, failed: 0 });
     expect(db.getApproval("ob-1")).toMatchObject({ cardRef: "live-ob-1", cardError: null });
     expect(await runtime.redeliverPendingCards()).toEqual({ delivered: 0, failed: 0 });
     expect(targets).toEqual(["cid-fin-approvals"]);
+  });
+
+  it("the re-push never posts a card decided in the meantime, and overlapping rounds do not double it (R4-M1)", async () => {
+    const delivered: string[] = [];
+    const updated: string[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let fail = true;
+    const { pushApproval, runtime, clock, api } = setup({
+      approvalTargets: { finance: "cid-fin-approvals" },
+      log: () => {},
+      cardTransport: {
+        async deliverCard(card) {
+          if (fail) throw new Error("down");
+          await gate;
+          delivered.push(card.outTrackId);
+          return { cardRef: `live-${card.outTrackId}` };
+        },
+        async updateCard(card: any) {
+          updated.push(card.cardData.cardParamMap.status);
+        },
+      },
+    });
+    await pushApproval({ outboxId: "ob-a" });
+    await pushApproval({ outboxId: "ob-b" });
+    fail = false;
+    // ob-b is decided on the console before any re-push
+    expect((await api("/api/approvals/ob-b/decision", { action: "reject" })).status).toBe(200);
+    clock.advance(61_000);
+    const round1 = runtime.redeliverPendingCards();
+    const round2 = runtime.redeliverPendingCards(); // joins round 1
+    // ob-a gets decided while its card is on the way
+    await new Promise((r) => setTimeout(r, 10));
+    expect((await api("/api/approvals/ob-a/decision", { action: "approve" })).status).toBe(200);
+    release();
+    expect(await round1).toEqual(await round2);
+    expect(delivered).toEqual(["ob-a"]); // ob-b never posted, ob-a once
+    expect(updated.at(-1)).toBe("APPROVED"); // and brought up to date after delivery
   });
 
   it("concurrent pushes of one approval deliver the card once (R2-S2)", async () => {

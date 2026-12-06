@@ -82,11 +82,12 @@ if (dingtalkLive) {
 }
 
 // Approval cards whose delivery failed are re-pushed at startup and every minute until they reach DingTalk.
+let redeliverRound: Promise<unknown> = Promise.resolve();
 const redeliver = () =>
-  runtime
+  (redeliverRound = runtime
     .redeliverPendingCards()
     .then((r) => r.delivered + r.failed && console.log(`[gateway] card re-push: ${r.delivered} delivered, ${r.failed} still failing`))
-    .catch((e) => console.error(`[gateway] card re-push failed: ${(e as Error).message}`));
+    .catch((e) => console.error(`[gateway] card re-push failed: ${(e as Error).message}`)));
 void redeliver();
 const redeliverTimer = setInterval(redeliver, Number(env.CARD_REDELIVER_MS ?? 60_000));
 
@@ -98,8 +99,10 @@ for (const sig of ["SIGINT", "SIGTERM"] as const) {
   process.once(sig, async () => {
     stream?.stop();
     clearInterval(redeliverTimer);
-    server.close();
-    // Let in-flight deliveries record their outcome before the DB closes (bounded by the host-event deadline).
+    // Nothing may write after db.close(): stop taking requests and wait for those in flight, for the card
+    // re-push round, and for inbox deliveries (each bounded by its own deadline).
+    await new Promise<void>((r) => server.close(() => r()));
+    await redeliverRound;
     await inbox.stop().catch(() => {});
     db.close();
     process.exit(0);

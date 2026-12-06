@@ -88,7 +88,7 @@ export function createInboxWorker(o: {
     let r: { status: number; body: any } | null = null;
     let error = "";
     try {
-      r = await o.handle(it.kind as InboxKind, it.payload, it.frameId);
+      r = await o.handle(it.kind as InboxKind, it.payload, it.frameId ?? it.dedupeKey); // a stable id when the frame had none
     } catch (e) {
       error = String((e as Error)?.message ?? e).slice(0, 300);
     }
@@ -108,22 +108,30 @@ export function createInboxWorker(o: {
     log(`[inbox] ${it.dedupeKey} attempt ${it.attempts + 1} failed (${r?.status ?? error}); retry in ${delay}ms`);
   }
 
-  /** Start every due item whose lane is free, up to maxConcurrent. */
+  /**
+   * Start every due item whose lane is free, up to maxConcurrent. Pages through the due items, so a backlog in
+   * one busy lane (a chatty group behind a long agent run) cannot hide card callbacks queued after it.
+   */
   function pump() {
     if (inFlight.size >= maxConcurrent) return;
-    for (const it of o.db.dueInbox(now(), 200)) {
-      if (inFlight.size >= maxConcurrent) break;
-      const lane = laneOf(it);
-      if (inFlight.has(it.id) || busyLanes.has(lane)) continue;
-      busyLanes.add(lane);
-      const p = deliver(it)
-        .catch((e) => log(`[inbox] ${it.dedupeKey} delivery crashed: ${(e as Error).message}`))
-        .finally(() => {
-          busyLanes.delete(lane);
-          inFlight.delete(it.id);
-          if (!stopped || draining) pump();
-        });
-      inFlight.set(it.id, p);
+    for (let after = 0; inFlight.size < maxConcurrent; ) {
+      const page = o.db.dueInbox(now(), 200, after);
+      if (!page.length) break;
+      after = page[page.length - 1]!.id;
+      for (const it of page) {
+        if (inFlight.size >= maxConcurrent) break;
+        const lane = laneOf(it);
+        if (inFlight.has(it.id) || busyLanes.has(lane)) continue;
+        busyLanes.add(lane);
+        const p = deliver(it)
+          .catch((e) => log(`[inbox] ${it.dedupeKey} delivery crashed: ${(e as Error).message}`))
+          .finally(() => {
+            busyLanes.delete(lane);
+            inFlight.delete(it.id);
+            if (!stopped || draining) pump();
+          });
+        inFlight.set(it.id, p);
+      }
     }
   }
 

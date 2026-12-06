@@ -159,10 +159,11 @@ export function createGatewayRuntime(cfg: GatewayConfig) {
   const db = cfg.db;
   const now = cfg.clock ?? Date.now;
   const doFetch = cfg.fetch ?? fetch;
-  const staleMs = cfg.inflightTimeoutMs ?? 5 * 60_000;
   const requestTimeoutMs = cfg.requestTimeoutMs ?? 30_000;
   // A host event may run a whole agent turn including a sandbox job (SANDBOX_TIMEOUT_MS, 10 min by default).
   const hostEventTimeoutMs = cfg.hostEventTimeoutMs ?? 11 * 60_000;
+  // An in-progress claim is only presumed dead once the call it guards has certainly timed out.
+  const staleMs = Math.max(cfg.inflightTimeoutMs ?? 0, hostEventTimeoutMs + 60_000);
   const approvalTtlMs = cfg.approvalTtlMs ?? 24 * 60 * 60_000;
   const proofTtlMs = cfg.proofTtlMs;
   const maxSkewMs = cfg.signatureMaxSkewMs ?? DEFAULT_SIGNATURE_MAX_SKEW_MS;
@@ -339,7 +340,10 @@ export function createGatewayRuntime(cfg: GatewayConfig) {
     }
     const decision = a.action === "approve" ? "APPROVED" : "REJECTED";
     return idempotent(route, requestId, async () => {
-      if (row.status === "EXPIRED" || (row.status === "PENDING" && row.expiresAt != null && now() > row.expiresAt)) {
+      // A retry of a decision that already went to the host must reach it again even if the approval has
+      // expired meanwhile: the host may have acted on it, and only the kernel (deduping on requestId) knows.
+      const retryOfForwarded = row.forwardedRequestId === requestId;
+      if (!retryOfForwarded && (row.status === "EXPIRED" || (row.status === "PENDING" && row.expiresAt != null && now() > row.expiresAt))) {
         db.expireApproval(row.outboxId, now());
         return { status: 410, body: { ok: false, error: "OUTBOX_EXPIRED", outboxId: row.outboxId } };
       }
@@ -356,6 +360,7 @@ export function createGatewayRuntime(cfg: GatewayConfig) {
         );
       }
 
+      db.markDecisionForwarded(row.outboxId, requestId);
       const h = await postHostEvent(row.domain, row.taskId, { requestId, source, type: "outbox.decision", payload });
       if (h.status >= 500) return hostFailure(h);
       const hb = h.body && typeof h.body === "object" ? h.body : {};
@@ -365,7 +370,7 @@ export function createGatewayRuntime(cfg: GatewayConfig) {
       if (hb.ok === false) return { status: 409, body };
 
       const card = renderDingTalkApprovalCard({ ...row, ...(row.machine ?? NO_MACHINE_FACTS), status: decision, decidedBy: a.actor, decisionNote: a.note ?? null });
-      if (db.decideApproval(row.outboxId, { status: decision, by: a.actor, note: a.note ?? null, at: now(), card })) {
+      if (db.decideApproval(row.outboxId, { status: decision, by: a.actor, note: a.note ?? null, at: now(), card }, { evenIfExpired: retryOfForwarded })) {
         db.pushIm({ channel: "dingtalk", kind: "card_update", toUser: APPROVER_BY_DOMAIN[row.domain], payload: card, createdAt: now() });
         if (cfg.cardTransport) {
           // The decision already stands (the kernel has it); a failed card refresh is logged and kept on the row.
@@ -412,7 +417,7 @@ export function createGatewayRuntime(cfg: GatewayConfig) {
     }
   };
   const badJson: Result = { status: 400, body: { ok: false, error: "BAD_REQUEST", message: "body must be JSON" } };
-  const bearer = (c: Context) => (c.req.header("authorization") ?? "").replace(/^Bearer\s+/i, "");
+  const bearer = (c: Context) => /^Bearer\s+(.+)$/i.exec(c.req.header("authorization") ?? "")?.[1] ?? ""; // a bare token is not a bearer token
   const hdrId = (c: Context) => c.req.header("x-request-id");
 
   app.get("/health", (c) => c.json({ ok: true, service: "gateway" }));
@@ -486,16 +491,24 @@ export function createGatewayRuntime(cfg: GatewayConfig) {
   }
 
   /** One live delivery per outbox at a time: a concurrent push waits for it instead of delivering twice. */
-  const delivering = new Map<string, Promise<{ ok: true; ref: string } | { ok: false; error: string }>>();
+  const delivering = new Map<string, Promise<{ ok: true; ref: string } | { ok: false; error: string; skipped?: boolean }>>();
   function deliverOnce(outboxId: string, card: unknown, target: string | undefined, fallbackRef: string) {
     let p = delivering.get(outboxId);
     if (!p) {
       p = (async () => {
         try {
+          // Re-read: a stale caller (re-push loop, retried push) must not post a card that was decided or sent.
+          const cur = db.getApproval(outboxId);
+          if (!cur || cur.status !== "PENDING" || (cur.expiresAt != null && now() > cur.expiresAt)) return { ok: false as const, error: "not pending", skipped: true };
+          if (cur.cardRef) return { ok: true as const, ref: cur.cardRef };
           if (!target) throw new Error("no approval conversation configured for this domain");
           const delivered = await cfg.cardTransport!.deliverCard(card, target);
           const ref = delivered?.cardRef || fallbackRef;
           db.setCardDelivery(outboxId, { ref, error: null });
+          // Decided while the card was on its way: bring the delivered card up to date.
+          const after = db.getApproval(outboxId);
+          if (after && after.status !== "PENDING" && after.card)
+            await cfg.cardTransport!.updateCard(after.card).catch((e) => db.setCardDelivery(outboxId, { error: `update: ${errMsg(e)}` }));
           return { ok: true as const, ref };
         } catch (e) {
           log(`[gateway] dingtalk card delivery failed for ${outboxId}: ${errMsg(e)}`);
@@ -515,17 +528,32 @@ export function createGatewayRuntime(cfg: GatewayConfig) {
    * itself sleeps until a decision, so without this a failed first delivery would need a manual resume.
    */
   async function redeliverPendingCards(): Promise<{ delivered: number; failed: number }> {
-    let delivered = 0;
-    let failed = 0;
-    if (!cfg.cardTransport) return { delivered, failed };
-    for (const row of db.listApprovals("PENDING")) {
-      if (row.cardRef || (row.expiresAt != null && now() > row.expiresAt)) continue;
-      const d = await deliverOnce(row.outboxId, row.card, cfg.approvalTargets?.[row.domain as Domain], `card-${row.outboxId}`);
-      if (d.ok) delivered++;
-      else failed++;
-    }
-    return { delivered, failed };
+    if (redelivering) return redelivering; // single flight: a slow round is joined, never doubled
+    redelivering = (async () => {
+      let delivered = 0;
+      let failed = 0;
+      if (!cfg.cardTransport) return { delivered, failed };
+      for (const { outboxId } of db.listApprovals("PENDING")) {
+        const row = db.getApproval(outboxId); // fresh: earlier deliveries in this round take time
+        if (!row || row.status !== "PENDING" || row.cardRef || (row.expiresAt != null && now() > row.expiresAt)) continue;
+        const b = redeliverBackoff.get(outboxId);
+        if (b && now() < b.nextAt) continue;
+        const d = await deliverOnce(outboxId, row.card, cfg.approvalTargets?.[row.domain as Domain], `card-${outboxId}`);
+        if (d.ok) {
+          delivered++;
+          redeliverBackoff.delete(outboxId);
+        } else if (!("skipped" in d && d.skipped)) {
+          failed++;
+          const n = (b?.failures ?? 0) + 1; // 1, 2, 4 ... 30 min between attempts for a card that keeps failing
+          redeliverBackoff.set(outboxId, { failures: n, nextAt: now() + Math.min(30 * 60_000, 60_000 * 2 ** (n - 1)) });
+        }
+      }
+      return { delivered, failed };
+    })().finally(() => (redelivering = null));
+    return redelivering;
   }
+  let redelivering: Promise<{ delivered: number; failed: number }> | null = null;
+  const redeliverBackoff = new Map<string, { failures: number; nextAt: number }>();
 
   app.post("/internal/approvals", async (c) => {
     const b = await readJson(c);
@@ -726,6 +754,13 @@ export function createGatewayRuntime(cfg: GatewayConfig) {
 
   app.get("/api/im-messages", (c) => c.json(db.listIm()));
   app.get("/api/inbox", (c) => c.json(db.listInbox(c.req.query("status")?.toUpperCase() || undefined)));
+  /** Replay a DEAD inbox item (after fixing what made it fail). */
+  app.post("/api/inbox/:id/retry", (c) => {
+    const id = Number(c.req.param("id"));
+    if (!Number.isInteger(id) || !db.retryInboxNow(id, now())) return c.json({ ok: false, error: "NOT_FOUND" }, 404);
+    log(`[gateway] inbox item ${id} replayed by ${operatorOf(c)}`);
+    return c.json({ ok: true, id });
+  });
 
   app.get("/api/timers", (c) => {
     const taskId = c.req.query("taskId");

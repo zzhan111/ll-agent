@@ -80,7 +80,7 @@ export function normalizeDingTalkMessage(body: any): Normalised<InboundText> {
       nativeId: msgId,
       sender: str(body.senderNick) ?? str(body.senderStaffId) ?? str(body.senderId) ?? "unknown",
       text,
-      conversationId: str(body.conversationId) ?? "",
+      conversationId: str(body.conversationId) ?? str(body.openConversationId) ?? "",
       msgId,
     },
   };

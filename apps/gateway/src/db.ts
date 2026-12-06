@@ -4,6 +4,21 @@ import Database from "better-sqlite3";
 
 export type Domain = "tech" | "finance";
 
+const INBOX_SQL = `
+      CREATE TABLE IF NOT EXISTS inbox (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        kind TEXT NOT NULL,                    -- dingtalk.bot | dingtalk.card
+        dedupe_key TEXT NOT NULL UNIQUE,       -- business id (msgId / callbackId), not the transport frame id
+        payload TEXT NOT NULL,
+        frame_id TEXT,
+        status TEXT NOT NULL CHECK (status IN ('PENDING','DONE','DEAD')),   -- DEAD: gave up after maxAttempts
+        attempts INTEGER NOT NULL DEFAULT 0,
+        next_at INTEGER NOT NULL,
+        last_status INTEGER, last_error TEXT,
+        created_at INTEGER NOT NULL, done_at INTEGER
+      )
+`;
+
 export interface ApprovalRecord {
   outboxId: string;
   domain: Domain;
@@ -24,6 +39,8 @@ export interface ApprovalRecord {
   cardError: string | null;
   /** Card facts verified by the tool proxy (sandbox_jobs), never taken from tool args. */
   machine: MachineFacts | null;
+  /** requestId of the decision already sent to the host; its retries must reach the host even after expiry. */
+  forwardedRequestId: string | null;
 }
 
 export interface MachineFacts {
@@ -73,18 +90,7 @@ export class GatewayDb {
         decided_by TEXT, decision_note TEXT, created_at INTEGER NOT NULL, decided_at INTEGER, expires_at INTEGER, card TEXT
       );
       CREATE INDEX IF NOT EXISTS approvals_status ON approvals(status, created_at);
-      CREATE TABLE IF NOT EXISTS inbox (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        kind TEXT NOT NULL,                    -- dingtalk.bot | dingtalk.card
-        dedupe_key TEXT NOT NULL UNIQUE,       -- business id (msgId / callbackId), not the transport frame id
-        payload TEXT NOT NULL,
-        frame_id TEXT,
-        status TEXT NOT NULL CHECK (status IN ('PENDING','DONE','DEAD')),   -- DEAD: gave up after maxAttempts
-        attempts INTEGER NOT NULL DEFAULT 0,
-        next_at INTEGER NOT NULL,
-        last_status INTEGER, last_error TEXT,
-        created_at INTEGER NOT NULL, done_at INTEGER
-      );
+      ${INBOX_SQL};
       CREATE INDEX IF NOT EXISTS inbox_due ON inbox(status, next_at);
       CREATE TABLE IF NOT EXISTS im_outbox (
         id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, kind TEXT NOT NULL, to_user TEXT,
@@ -98,6 +104,18 @@ export class GatewayDb {
     if (!approvalCols.some((c) => c.name === "card_ref")) this.db.exec("ALTER TABLE approvals ADD COLUMN card_ref TEXT");
     if (!approvalCols.some((c) => c.name === "card_error")) this.db.exec("ALTER TABLE approvals ADD COLUMN card_error TEXT");
     if (!approvalCols.some((c) => c.name === "machine")) this.db.exec("ALTER TABLE approvals ADD COLUMN machine TEXT");
+    if (!approvalCols.some((c) => c.name === "forwarded_request_id")) this.db.exec("ALTER TABLE approvals ADD COLUMN forwarded_request_id TEXT");
+    // Inbox tables created before the DEAD state existed carry the old CHECK constraint: rebuild them in place.
+    const inboxSql = (this.db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='inbox'").get() as { sql: string } | undefined)?.sql ?? "";
+    if (inboxSql && !inboxSql.includes("'DEAD'")) {
+      this.db.transaction(() => {
+        this.db.exec("ALTER TABLE inbox RENAME TO inbox_old");
+        this.db.exec(INBOX_SQL);
+        this.db.exec("INSERT INTO inbox SELECT * FROM inbox_old");
+        this.db.exec("DROP TABLE inbox_old");
+        this.db.exec("CREATE INDEX IF NOT EXISTS inbox_due ON inbox(status, next_at)");
+      })();
+    }
     this.db.exec("CREATE INDEX IF NOT EXISTS approvals_task ON approvals(domain, task_id)");
   }
 
@@ -197,10 +215,11 @@ export class GatewayDb {
   }
 
   /** Records a decision on a still-PENDING row. Returns true if the row changed. */
-  decideApproval(outboxId: string, d: { status: string; by: string; note: string | null; at: number; card: unknown }): boolean {
+  /** `evenIfExpired`: the host accepted a decision forwarded before the row expired locally; record it. */
+  decideApproval(outboxId: string, d: { status: string; by: string; note: string | null; at: number; card: unknown }, o: { evenIfExpired?: boolean } = {}): boolean {
     return (
       this.db
-        .prepare("UPDATE approvals SET status=?, decided_by=?, decision_note=?, decided_at=?, card=? WHERE outbox_id=? AND status='PENDING'")
+        .prepare(`UPDATE approvals SET status=?, decided_by=?, decision_note=?, decided_at=?, card=? WHERE outbox_id=? AND status IN ('PENDING'${o.evenIfExpired ? ",'EXPIRED'" : ""})`)
         .run(d.status, d.by, d.note, d.at, JSON.stringify(d.card), outboxId).changes === 1
     );
   }
@@ -224,8 +243,16 @@ export class GatewayDb {
         .run(i.kind, i.dedupeKey, JSON.stringify(i.payload), i.frameId, i.now, i.now).changes === 1
     );
   }
-  dueInbox(now: number, limit = 20): InboxItem[] {
-    return (this.db.prepare("SELECT * FROM inbox WHERE status='PENDING' AND next_at<=? ORDER BY id LIMIT ?").all(now, limit) as any[]).map(toInbox);
+  dueInbox(now: number, limit = 20, afterId = 0): InboxItem[] {
+    return (this.db.prepare("SELECT * FROM inbox WHERE status='PENDING' AND next_at<=? AND id>? ORDER BY id LIMIT ?").all(now, afterId, limit) as any[]).map(toInbox);
+  }
+  /** Operator replay of a DEAD (or stuck) item: back to PENDING, due now, attempts reset. */
+  retryInboxNow(id: number, now: number): boolean {
+    return this.db.prepare("UPDATE inbox SET status='PENDING', attempts=0, next_at=?, done_at=NULL WHERE id=? AND status IN ('DEAD','PENDING')").run(now, id).changes === 1;
+  }
+  /** Records the first decision forwarded to the host for an approval. */
+  markDecisionForwarded(outboxId: string, requestId: string) {
+    this.db.prepare("UPDATE approvals SET forwarded_request_id=? WHERE outbox_id=? AND forwarded_request_id IS NULL").run(requestId, outboxId);
   }
   finishInbox(id: number, status: number, now: number) {
     this.db.prepare("UPDATE inbox SET status='DONE', attempts=attempts+1, last_status=?, last_error=NULL, done_at=? WHERE id=?").run(status, now, id);
@@ -270,7 +297,7 @@ export interface InboxItem {
   dedupeKey: string;
   payload: any;
   frameId: string | null;
-  status: "PENDING" | "DONE";
+  status: "PENDING" | "DONE" | "DEAD";
   attempts: number;
   nextAt: number;
   lastStatus: number | null;
@@ -303,5 +330,6 @@ function toApproval(r: any): ApprovalRecord {
     cardRef: r.card_ref ?? null,
     cardError: r.card_error ?? null,
     machine: r.machine ? JSON.parse(r.machine) : null,
+    forwardedRequestId: r.forwarded_request_id ?? null,
   };
 }

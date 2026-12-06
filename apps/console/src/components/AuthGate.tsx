@@ -16,8 +16,9 @@ export function AuthGate({ children }: { children: (operator: string, signOut: (
       setState({ kind: "ready", operator: s.operator });
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) {
+        const hadToken = !!(getToken() || token); // read before clearing, or the message never shows
         clearToken();
-        setState({ kind: "login", error: getToken() || token ? "令牌无效或已停用" : undefined });
+        setState({ kind: "login", error: hadToken ? "令牌无效或已停用" : undefined });
       } else setState({ kind: "login", error: e instanceof Error ? e.message : String(e) });
     }
   }, [token]);
