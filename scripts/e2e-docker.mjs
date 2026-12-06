@@ -67,6 +67,20 @@ const inj = await sandbox(`sre-e2e:${run}:inject`, { task_prompt: "x", owned_pat
 ok(inj.status === 400 && inj.body.error?.code === "BAD_ARGS", "option-looking base_ref is refused (400)");
 if (repo) ok(tryRun("git", ["-C", repo, "worktree", "list"])?.split("\n").length === 1, "no git worktrees were created");
 
+const proxyCtr = sh("docker", ["ps", "-q", "--filter", "label=com.docker.compose.service=proxy-tech"]).split("\n")[0];
+if (proxyCtr) ok(sh("docker", ["exec", proxyCtr, "sh", "-c", "ls -A /tmp/ll-sandbox 2>/dev/null || true"]) === "", "proxy-tech left no scratch files (/tmp/ll-sandbox empty)");
+
+const protoTokens = await Promise.all(
+  ["toString", "constructor", "__proto__"].map(async (t) =>
+    (await fetch(`${PROXY}/v1/tools/sandbox_run_blueprint`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${t}`, "x-task-id": "sre-e2e" },
+      body: JSON.stringify({ args: { task_prompt: "x", owned_paths: ["src/**"] } }),
+    })).status,
+  ),
+);
+ok(protoTokens.every((s) => s === 401), `prototype member names are not host tokens (${protoTokens.join(", ")})`);
+
 const net = JSON.parse(sh("docker", ["network", "inspect", "ll-sandbox"]))[0];
 ok(net.Internal === true, "the sandbox network is internal (no route out)");
 const members = Object.values(net.Containers ?? {}).map((c) => c.Name);

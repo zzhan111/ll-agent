@@ -21,13 +21,31 @@ if (!existsSync(dataDir) || !lstatSync(dataDir).isDirectory()) {
   process.exit(1);
 }
 
-/** Regular *.sqlite files only; symlinks (files or directories) are skipped, never followed. */
+/** Sandbox copy-outs (older layouts kept them under /data); their content is untrusted and not ours to back up. */
+const SKIP_DIRS = new Set(["sandbox-scratch", "ll-sandbox"]);
+
+/**
+ * Regular *.sqlite files only; symlinks (files or directories) are skipped, never followed. An unreadable
+ * entry is reported and skipped instead of aborting the whole backup.
+ */
 function walkSqlite(dir) {
   const files = [];
-  for (const entry of readdirSync(dir)) {
+  let entries;
+  try {
+    entries = readdirSync(dir);
+  } catch (e) {
+    console.error(`skipped unreadable directory ${relative(dataDir, dir) || "."}: ${e.code ?? e.message}`);
+    return files;
+  }
+  for (const entry of entries) {
     const full = join(dir, entry);
-    const st = lstatSync(full);
-    if (st.isSymbolicLink()) continue;
+    let st;
+    try {
+      st = lstatSync(full);
+    } catch {
+      continue;
+    }
+    if (st.isSymbolicLink() || (st.isDirectory() && SKIP_DIRS.has(entry))) continue;
     if (st.isDirectory()) files.push(...walkSqlite(full));
     else if (st.isFile() && entry.endsWith(".sqlite")) files.push(full);
   }

@@ -42,7 +42,7 @@ services:
       SANDBOX_MEMORY: "${SANDBOX_MEMORY:-2g}"
       SANDBOX_CPUS: "${SANDBOX_CPUS:-2}"
       SANDBOX_TIMEOUT_MS: "${SANDBOX_TIMEOUT_MS:-600000}"
-      SANDBOX_SCRATCH_DIR: /data/sandbox-scratch
+      SANDBOX_SCRATCH_DIR: /tmp/ll-sandbox   # never under /data: the SQLite backup walks that tree
       DOCKER_HOST: unix:///var/run/docker.sock
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
@@ -52,3 +52,5 @@ networks:
   sandbox:
     name: ll-sandbox
     internal: true
+    # ICC stays on: with enable_icc=false a sandbox could not reach llm-relay-sandbox on this bridge either.
+    # Sandboxes reach only each other and the relay; none of them holds a secret.

@@ -46,7 +46,7 @@ services:
     command: pnpm exec tsx src/main.ts
     environment: { PORT: 4110, TIMER_DB: /data/timer.sqlite, GATEWAY_URL: "http://gateway:4000", INTERNAL_TOKEN: "${INTERNAL_TOKEN:-dev-internal-token}" }
     volumes: ["${LL_DATA_DIR:-./data}/timer:/data"]
-    networks: [edge, finance]
+    networks: [finance]       # reaches the gateway and proxy-finance there; no egress
 
   proxy-tech:
     <<: *app
@@ -87,7 +87,7 @@ services:
       DINGTALK_APP_KEY: "${DINGTALK_APP_KEY:-}"
       DINGTALK_APP_SECRET: "${DINGTALK_APP_SECRET:-}"
       DINGTALK_API_BASE: "${DINGTALK_API_BASE:-https://api.dingtalk.com}"
-      DINGTALK_ROBOT_CODE: "${DINGTALK_ROBOT_CODE:-}"
+      DINGTALK_ROBOT_CODE: "${FINANCE_DINGTALK_ROBOT_CODE:-${DINGTALK_ROBOT_CODE:-}}"
     volumes:
       - "${LL_DATA_DIR:-./data}/proxy-finance:/data"
       - "${FINANCE_LEDGER_HOST_DIR:-./examples/finance-ledger}:/ledger:ro"
@@ -147,6 +147,8 @@ services:
       CONSOLE_ORIGINS: "${CONSOLE_ORIGINS:-}"
       CONSOLE_DEMO: "${CONSOLE_DEMO:-}"
       CONSOLE_APPROVALS: "${CONSOLE_APPROVALS:-}"
+      CONSOLE_TECH_APPROVERS: "${CONSOLE_TECH_APPROVERS:-}"
+      CONSOLE_FINANCE_APPROVERS: "${CONSOLE_FINANCE_APPROVERS:-}"
       APPROVAL_SECRET: "${APPROVAL_SECRET:-dev-approval-secret}"
       ADMIN_TOKEN: "${ADMIN_TOKEN:-dev-admin-token}"
       HOST_TECH_URL: "http://host-tech:4201"
@@ -184,6 +186,7 @@ services:
     environment:
       VITE_GATEWAY_URL: "${VITE_GATEWAY_URL:-http://localhost:4000}"
       VITE_ALLOWED_GATEWAY_ORIGINS: "${VITE_ALLOWED_GATEWAY_ORIGINS:-http://127.0.0.1:4000,http://localhost:4000}"
+      CONSOLE_ALLOWED_HOSTS: "${CONSOLE_ALLOWED_HOSTS:-}"
     ports: ["${CONSOLE_BIND:-127.0.0.1}:5173:5173"]
     networks: [edge]
 

@@ -7,6 +7,8 @@ node scripts/init-intranet-env.mjs
 ```
 该脚本自动生成强随机密钥及经 HKDF 域隔离派生的 `HOST_TOKEN_TECH` / `HOST_TOKEN_FINANCE`（写入 `.env`，权限 `600`）。`.env` 已被 `.dockerignore` 与 `.gitignore` 排除；若两者任一未排除 `.env`，脚本拒绝写入，避免密钥被 `COPY . .` 打进镜像。
 
+> **联调状态**：钉钉（`DINGTALK_MODE=live`、`FINANCE_DINGTALK_MODE=live`）和 Gitee（`GITEE_MODE=live`）的 live 适配器尚未在真实钉钉企业、真实 Gitee 仓库上联调过，字段解析按文档并做了容错。默认保持 `fixture`；按 [WINDOWS_E2E.md](./WINDOWS_E2E.md) B 段联调通过之前，不要接入真实业务群和生产代码仓库。docker 沙箱已在真实 Docker daemon（Linux）上跑通 `scripts/e2e-docker.mjs`。
+
 任何服务在 `live` / `docker` 模式下缺少必填变量、或共享密钥仍是 `dev-*` / `change-me*` 占位值时都会**拒绝启动**，不会静默回落到 fixture 或 mock 密钥。
 
 ## 2. 钉钉企业内部应用（Stream 出站模式 · 零公网入站端口）
@@ -21,9 +23,9 @@ node scripts/init-intranet-env.mjs
    - `TECH_APPROVERS=<技术审批人 staffId 逗号列表>`、`FINANCE_APPROVERS=<财务审批人 staffId 逗号列表>`：live 模式必填；名单为空时任何人都不能在钉钉里审批
    - `DINGTALK_ROBOT_CODE`：发卡片用的机器人编码（不填则用 `DINGTALK_CLIENT_ID`）
    - `DINGTALK_CARD_CORP_CHECK`：`when-present`（默认，回调带 corpId 时必须等于 `DINGTALK_CORP_ID`）或 `strict`（回调必须带 corpId）。卡片回调兼容 `actionIds`、`cardPrivateData.params` / 顶层 `params`、`userId` / `staffId` 等字段写法
-   - 卡片投递失败时 `/internal/approvals` 返回 502，内核会在下次唤醒时重推；失败原因记在审批行的 `cardError`
-   - Stream 帧先写入网关的持久化 inbox 再 ACK，按 msgId/callbackId 去重，后台重试直到得到最终结果；入库失败则回非 200，让钉钉重投。积压情况见 `GET /api/inbox`
-4. 控制台登录：浏览器包里不含任何 token。live 模式必须设 `CONSOLE_USERS="张三:<≥24 位 token>,李四:<token>"` 与 `CONSOLE_ORIGINS=http://<控制台地址>:5173`；操作员在登录页输入自己的 token，审计里的 actor 就是冒号前的名字。控制台审批默认关闭（需要时 `CONSOLE_APPROVALS=enabled`），演示接口默认关闭（`CONSOLE_DEMO=enabled` 打开）。
+   - 卡片投递失败时 `/internal/approvals` 返回 502，失败原因记在审批行的 `cardError`；网关启动时和之后每分钟（`CARD_REDELIVER_MS`）会重推所有未送达、未过期的待审批卡片，所以修正配置（如模板 ID、审批群）并重启后会自动补发，无需手工唤醒任务
+   - Stream 帧先写入网关的持久化 inbox 再 ACK，按 msgId/callbackId 去重（无 callbackId 的卡片回调按卡片+操作人+点击内容去重），后台重试直到得到最终结果；入库失败则回非 200，让钉钉重投。投递按通道并行：同一个群的消息按顺序，卡片回调各自独立，一个群里的长任务不会卡住审批和另一个域。重试 50 次仍失败的进入 `DEAD`。积压和死信见 `GET /api/inbox?status=PENDING` / `?status=DEAD`
+4. 控制台登录：浏览器包里不含任何 token。live 模式必须设 `CONSOLE_USERS="张三:<≥24 位 token>,李四:<token>"` 与 `CONSOLE_ORIGINS=http://<控制台地址>:5173`；操作员在登录页输入自己的 token，审计里的 actor 就是冒号前的名字。控制台审批默认关闭；需要时设 `CONSOLE_APPROVALS=enabled`，并用 `CONSOLE_TECH_APPROVERS` / `CONSOLE_FINANCE_APPROVERS` 按域列出可审批的操作员名（必须在 `CONSOLE_USERS` 里），名单外的操作员审批返回 403。演示接口默认关闭（`CONSOLE_DEMO=enabled` 打开）。用域名访问控制台时设 `CONSOLE_ALLOWED_HOSTS=console.intranet`（localhost 与 IP 始终可用）。token 不能是 `dev-*` / `change-me*` 等占位值。目前没有会话过期：撤销某人的权限需从 `CONSOLE_USERS` 删除后重启 gateway。
 5. 若同时为财务域开启真实钉钉外发消息：`FINANCE_DINGTALK_MODE=live` 并配置 `DINGTALK_APP_KEY` / `DINGTALK_APP_SECRET`（仅注入 `proxy-finance`，`host-finance` 进程永不持有）。
 
 ## 3. 技术域：Gitee + 无密钥隔离沙箱 + 内网模型网关
@@ -60,4 +62,14 @@ node scripts/init-intranet-env.mjs
   node scripts/backup-sqlite.mjs --data ./data --out ./backups/daily
   ```
   备份目录权限 `700`、文件 `600`；找不到任何库时退出码 2，任一库失败时退出码 3。
+- 沙箱候选提交的引用 `refs/ll-sandbox/*` 目前不会自动回收（只有通过围栏和检查的结果才会写）。定期在 `SANDBOX_REPO_HOST_DIR` 仓库里手工清理，例如删除 14 天前的：
+  ```bash
+  cd <SANDBOX_REPO_HOST_DIR>
+  git for-each-ref --format='%(refname) %(committerdate:unix)' refs/ll-sandbox/ \
+    | awk -v cut=$(( $(date +%s) - 14*86400 )) '$2 < cut {print "delete " $1}' \
+    | git update-ref --stdin
+  git gc --prune=now
+  ```
+  若某个候选提交已建成 PR，PR 分支本身仍保留该提交，删 ref 不影响。
+- 沙箱拷出的临时文件在 proxy-tech 容器的 `/tmp/ll-sandbox`，不在 `/data` 下，不会被备份脚本扫到；备份脚本也会跳过名为 `sandbox-scratch` / `ll-sandbox` 的目录，读不了的目录会报告并跳过。
 - 合规证据链导出（控制台 API）：`GET /api/tasks/:domain/:taskId/evidence`（带 `Authorization: Bearer <CONSOLE_USERS 中某个操作员的 token>`）。

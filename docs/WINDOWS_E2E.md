@@ -99,6 +99,8 @@ node scripts/backup-sqlite.mjs --data ./data
 
 ## B. 接入真实钉钉联调
 
+> 钉钉与 Gitee 的 live 模式尚未在真实环境联调过，默认 `fixture`。本段就是联调步骤；全部检查通过之前不要接入真实业务群和生产仓库。
+
 去掉 `docker-compose.e2e.yml`，按下表填好 `.env` 后重启：
 
 ```powershell
@@ -130,7 +132,9 @@ docker compose -f docker-compose.yml -f docker-compose.sandbox.yml up -d --build
 | `FINANCE_DINGTALK_MODE` + `DINGTALK_APP_KEY` / `DINGTALK_APP_SECRET` | 否 | 财务域向供应商发钉钉消息时才需要，只注入 `proxy-finance` |
 | `CONSOLE_USERS` | 是 | `姓名:token,...`，token ≥ 24 位；姓名会写入审计 |
 | `CONSOLE_ORIGINS` | 是 | 浏览器访问控制台用的地址，如 `http://127.0.0.1:5173` |
-| `CONSOLE_APPROVALS` / `CONSOLE_DEMO` | 否 | 默认关闭；`enabled` 打开 |
+| `CONSOLE_APPROVALS` / `CONSOLE_DEMO` | 否 | 默认关闭；`enabled` 打开。开启控制台审批时还要设 `CONSOLE_TECH_APPROVERS` / `CONSOLE_FINANCE_APPROVERS`（操作员名） |
+| `CONSOLE_ALLOWED_HOSTS` | 否 | 用域名打开控制台时填该域名 |
+| `FINANCE_DINGTALK_ROBOT_CODE` | 否 | 财务外发消息用的机器人编码；不填沿用 `DINGTALK_ROBOT_CODE` |
 | `GITEE_MODE=live`、`GITEE_OWNER`、`GITEE_REPO`、`GIT_TOKEN` | 技术域 | Gitee 机器人账号的私人令牌；目标仓库须开启分支保护（见 INTRANET_DEPLOY.md §3） |
 | `LLM_MODE=openai`、`LLM_UPSTREAM`、`LLM_API_KEY`、`LLM_MODEL` | 是 | 模型网关；`SANDBOX_LLM_UPSTREAM` 可单独给沙箱指定推理端点 |
 
@@ -145,9 +149,18 @@ docker compose -f docker-compose.yml -f docker-compose.sandbox.yml up -d --build
 - [ ] 审批人点「通过」：卡片状态更新为已通过；Gitee 上出现 PR；合并前若有人往 PR 分支推了新提交，应得到 `409 HEAD_SHA_MISMATCH`。
 - [ ] 审批人点「拒绝」：任务进入拒绝分支，不会调用 Gitee。
 - [ ] 临时停掉 gateway 再启动：期间钉钉里点的按钮在恢复后被处理（`GET /api/inbox` 无积压）。
-- [ ] 把 `DINGTALK_CARD_TEMPLATE_ID` 改错：`/internal/approvals` 返回 502，审批行带 `cardError`，修正后自动重推。
+- [ ] 把 `DINGTALK_CARD_TEMPLATE_ID` 改错：`/internal/approvals` 返回 502，审批行带 `cardError`；改正后重启 gateway，一分钟内卡片自动补发（日志 `card re-push: 1 delivered`）。
 - [ ] 控制台用 `CONSOLE_USERS` 中的 token 登录；审计里的 actor 是对应姓名。
 - [ ] 财务群：触发一次采购核对，确认结果正确，且 `host-finance` 容器里没有钉钉密钥（`docker exec <host-finance 容器> env`）。
+
+## C. 在 Windows 上原生跑单元测试（可选）
+
+```powershell
+pnpm install
+pnpm -r test
+```
+
+仓库带 `.gitattributes` 固定 LF；如果是在加这个文件之前克隆的，先执行 `git add --renormalize . ; git checkout -- .`。以下用例在 Windows 上会自动跳过，因为它们依赖 POSIX 语义：创建符号链接（需要管理员或开发者模式）、文件名含 `:`、`chmod 0500` 目录权限。模拟崩溃用的 SIGKILL 在 Windows 上是 TerminateProcess，测试通过子进程打印的标记识别；SQLite 临时目录在 Windows 上删不掉（文件仍被占用）时会忽略。沙箱驱动本身只在 Linux 容器里运行，用 A 段的 e2e 验证。
 
 ## 常见问题
 

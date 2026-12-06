@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, writeSync } from "node:fs";
 import { Kernel, ToolRegistry, type AgentModel, type ModelOutput, type ToolCall } from "../../src/index.js";
 
 export type Step = ToolCall[] | "done" | "sleep";
@@ -18,12 +18,22 @@ const count = (file: string, line: string) =>
   existsSync(file) ? readFileSync(file, "utf8").split("\n").filter((l) => l === line).length : 0;
 export const execCount = (file: string, tool: string) => count(file, tool);
 
+/**
+ * Die like a power cut. Writes a marker first: on Windows process.kill(SIGKILL) is TerminateProcess, so the
+ * parent sees an exit code rather than a signal and recognises the crash by the marker.
+ */
+function crash(): never {
+  writeSync(2, "__SIMULATED_SIGKILL__\n");
+  process.kill(process.pid, "SIGKILL");
+  throw new Error("unreachable");
+}
+
 export function build(o: ScenarioOpts, create: boolean, extra: { onModel?: () => void } = {}): Kernel {
   const exec = (name: string) => async (_a: unknown, ctx: any) => {
     appendFileSync(o.execLog, name + "\n");
     appendFileSync(o.execLog + ".idem", `${name} ${ctx.idempotencyKey}\n`);
     if (o.crashTool === name && count(o.execLog, name) <= (o.crashTimes ?? 1)) {
-      process.kill(process.pid, "SIGKILL");
+      crash();
     }
     return { tool: name, n: count(o.execLog, name) };
   };
@@ -45,7 +55,7 @@ export function build(o: ScenarioOpts, create: boolean, extra: { onModel?: () =>
   const notifier = {
     async push(rec: any) {
       if (o.notifyLog) appendFileSync(o.notifyLog, rec.id + "\n");
-      if (o.crashNotify) process.kill(process.pid, "SIGKILL");
+      if (o.crashNotify) crash();
       return { cardRef: "card-" + rec.id };
     },
   };

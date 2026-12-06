@@ -69,6 +69,11 @@ FINANCE_APPROVERS=
 CONSOLE_ORIGINS=http://127.0.0.1:5173
 # live: console approvals / demo endpoints are off unless set to "enabled"
 CONSOLE_APPROVALS=
+# with CONSOLE_APPROVALS=enabled: operator names (from CONSOLE_USERS) that may approve, per domain
+CONSOLE_TECH_APPROVERS=
+CONSOLE_FINANCE_APPROVERS=
+# DNS names the console is opened under (localhost and IPs always work)
+CONSOLE_ALLOWED_HOSTS=
 CONSOLE_DEMO=
 GATEWAY_BIND=127.0.0.1
 CONSOLE_BIND=127.0.0.1
@@ -100,7 +105,7 @@ FINANCE_LEDGER_HOST_DIR=./examples/finance-ledger
 FINANCE_DINGTALK_MODE=fixture
 DINGTALK_APP_KEY=
 DINGTALK_APP_SECRET=
-DINGTALK_ROBOT_CODE=
+FINANCE_DINGTALK_ROBOT_CODE=
 
 # --- SQLite data root on the host (bind-mounted per service; back up with scripts/backup-sqlite.mjs) ---
 LL_DATA_DIR=./data

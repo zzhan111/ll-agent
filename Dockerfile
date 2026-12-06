@@ -8,5 +8,6 @@ WORKDIR /app
 COPY . .
 RUN pnpm install --no-frozen-lockfile && chown -R node:node /app
 # Services run as the unprivileged `node` user (uid 1000); compose may override with LL_UID:LL_GID.
+ENV HOME=/tmp
 USER node
 # which service to run is chosen by `command:` in docker-compose.yml
