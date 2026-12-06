@@ -1,18 +1,45 @@
 # Physical isolation of the two domains:
-#  - tech and finance task data live in separate named volumes mounted ONLY into their own host
-#  - each host sits on its own network and can reach only its own proxy (+ the gateway)
+#  - tech and finance task data live in separate host directories mounted ONLY into their own services
+#  - each host sits on its own internal network and can reach only its own proxy (+ the gateway) and its
+#    own LLM relay; hosts have no internet/intranet egress and hold no LLM key (the relay injects it)
 #  - hosts get no business secrets; APPROVAL_SECRET/ADMIN_TOKEN go to the gateway and the proxies only
-#  - outbound traffic (Gitee, DingTalk API, the intranet LLM gateway) leaves through per-domain egress
-#    networks: tech-egress and finance-egress never share a member, so the two domains stay unreachable
-#    from each other. Point LLM_BASE_URL / SANDBOX_LLM_BASE_URL at a host the containers can resolve.
-#  - SQLite data lives in host directories under ${LL_DATA_DIR:-./data}/<service> so
-#    `node scripts/backup-sqlite.mjs --data ./data` can back it up from the host.
+#  - trusted egress: proxy-tech (Gitee) and llm-relay-tech on tech-egress; proxy-finance (DingTalk) and
+#    llm-relay-finance on finance-egress; the gateway (DingTalk Stream) on edge. No network has members
+#    of both domains except the gateway, so tech and finance stay unreachable from each other.
+#  - every service runs as ${LL_UID:-1000}:${LL_GID:-1000}; data-init creates and chowns the data dirs first,
+#    so `node scripts/backup-sqlite.mjs --data ./data` works as the same host user.
+#  - the docker sandbox is an opt-in overlay: docker-compose.sandbox.yml (see docs/INTRANET_DEPLOY.md)
 x-app: &app
   build: .
+  image: ll-agent:local
   restart: unless-stopped
   working_dir: /app
+  user: "${LL_UID:-1000}:${LL_GID:-1000}"
+  depends_on:
+    data-init: { condition: service_completed_successfully }
+
+x-relay: &relay
+  <<: *app
+  command: node scripts/llm-relay.mjs
+  environment: &relay-env
+    PORT: 3425
+    LLM_UPSTREAM: "${LLM_UPSTREAM:-}"
+    LLM_API_KEY: "${LLM_API_KEY:-}"
 
 services:
+  data-init:
+    image: ll-agent:local
+    build: .
+    user: "0:0"
+    restart: "no"
+    command:
+      - sh
+      - -c
+      - >-
+        for d in timer proxy-tech proxy-finance host-tech host-finance gateway; do mkdir -p /data/$$d && chown ${LL_UID:-1000}:${LL_GID:-1000} /data/$$d; done
+    volumes: ["${LL_DATA_DIR:-./data}:/data"]
+    network_mode: none
+
   timer:
     <<: *app
     working_dir: /app/apps/timer-service
@@ -37,14 +64,7 @@ services:
       GITEE_REPO: "${GITEE_REPO:-}"
       GITEE_API_BASE: "${GITEE_API_BASE:-https://gitee.com/api/v5}"
       GIT_TOKEN: "${GIT_TOKEN:-}"
-      # docker mode also needs the docker CLI + socket and a git checkout in this container; the proxy
-      # refuses to start in docker mode until SANDBOX_IMAGE/REPO_ROOT/WORKTREE_ROOT are all set.
-      TECH_SANDBOX_MODE: "${TECH_SANDBOX_MODE:-fixture}"
-      SANDBOX_LLM_BASE_URL: "${SANDBOX_LLM_BASE_URL:-http://127.0.0.1:8080/v1}"
-      SANDBOX_IMAGE: "${SANDBOX_IMAGE:-}"
-      SANDBOX_REPO_ROOT: "${SANDBOX_REPO_ROOT:-}"
-      SANDBOX_WORKTREE_ROOT: "${SANDBOX_WORKTREE_ROOT:-}"
-      SANDBOX_NETWORK: "${SANDBOX_NETWORK:-none}"
+      TECH_SANDBOX_MODE: fixture   # docker mode: add -f docker-compose.sandbox.yml
     volumes: ["${LL_DATA_DIR:-./data}/proxy-tech:/data"]
     networks: [tech, tech-egress]
 
@@ -62,7 +82,7 @@ services:
       TIMER_URL: "http://timer:4110"
       INTERNAL_TOKEN: "${INTERNAL_TOKEN:-dev-internal-token}"
       FINANCE_DATA_MODE: "${FINANCE_DATA_MODE:-fixture}"
-      FINANCE_LEDGER_DIR: "${FINANCE_LEDGER_DIR:-/ledger}"
+      FINANCE_LEDGER_DIR: /ledger
       FINANCE_DINGTALK_MODE: "${FINANCE_DINGTALK_MODE:-fixture}"
       DINGTALK_APP_KEY: "${DINGTALK_APP_KEY:-}"
       DINGTALK_APP_SECRET: "${DINGTALK_APP_SECRET:-}"
@@ -71,6 +91,14 @@ services:
     volumes:
       - "${LL_DATA_DIR:-./data}/proxy-finance:/data"
       - "${FINANCE_LEDGER_HOST_DIR:-./examples/finance-ledger}:/ledger:ro"
+    networks: [finance, finance-egress]
+
+  llm-relay-tech:
+    <<: *relay
+    networks: [tech, tech-egress]
+
+  llm-relay-finance:
+    <<: *relay
     networks: [finance, finance-egress]
 
   host-tech:
@@ -86,11 +114,11 @@ services:
       GATEWAY_URL: "http://gateway:4000"
       INTERNAL_TOKEN: "${INTERNAL_TOKEN:-dev-internal-token}"
       LLM_MODE: "${LLM_MODE:-mock}"
-      LLM_BASE_URL: "${LLM_BASE_URL:-}"
-      LLM_API_KEY: "${LLM_API_KEY:-}"
-      LLM_MODEL: "${LLM_MODEL:-gpt-4o-mini}"
+      LLM_BASE_URL: "http://llm-relay-tech:3425/v1"
+      LLM_API_KEY: relay-injects-the-key
+      LLM_MODEL: "${LLM_MODEL:-qwen-max}"
     volumes: ["${LL_DATA_DIR:-./data}/host-tech:/data"]
-    networks: [tech, tech-egress]   # egress only for the LLM gateway (LLM_MODE=openai)
+    networks: [tech]            # internal only: no egress
 
   host-finance:
     <<: *app
@@ -102,8 +130,9 @@ services:
       PORT: 4202
       PROXY_URL: "http://proxy-finance:4102"
       HOST_TOKEN: "${HOST_TOKEN_FINANCE:-dev-host-token-finance}"
+      LLM_BASE_URL: "http://llm-relay-finance:3425/v1"
     volumes: ["${LL_DATA_DIR:-./data}/host-finance:/data"]
-    networks: [finance, finance-egress]
+    networks: [finance]
 
   gateway:
     <<: *app
@@ -113,7 +142,11 @@ services:
       PORT: 4000
       GATEWAY_DB: /data/gateway.sqlite
       INTERNAL_TOKEN: "${INTERNAL_TOKEN:-dev-internal-token}"
-      CONSOLE_TOKEN: "${CONSOLE_TOKEN:-dev-console-token}"
+      CONSOLE_TOKEN: "${CONSOLE_TOKEN:-dev-console-token}"   # fixture mode only; live uses CONSOLE_USERS
+      CONSOLE_USERS: "${CONSOLE_USERS:-}"
+      CONSOLE_ORIGINS: "${CONSOLE_ORIGINS:-}"
+      CONSOLE_DEMO: "${CONSOLE_DEMO:-}"
+      CONSOLE_APPROVALS: "${CONSOLE_APPROVALS:-}"
       APPROVAL_SECRET: "${APPROVAL_SECRET:-dev-approval-secret}"
       ADMIN_TOKEN: "${ADMIN_TOKEN:-dev-admin-token}"
       HOST_TECH_URL: "http://host-tech:4201"
@@ -128,7 +161,9 @@ services:
       DINGTALK_CLIENT_ID: "${DINGTALK_CLIENT_ID:-}"
       DINGTALK_CLIENT_SECRET: "${DINGTALK_CLIENT_SECRET:-}"
       DINGTALK_CORP_ID: "${DINGTALK_CORP_ID:-}"
+      DINGTALK_CARD_CORP_CHECK: "${DINGTALK_CARD_CORP_CHECK:-}"
       DINGTALK_API_BASE: "${DINGTALK_API_BASE:-https://api.dingtalk.com}"
+      DINGTALK_ROBOT_CODE: "${DINGTALK_ROBOT_CODE:-}"
       DINGTALK_CARD_TEMPLATE_ID: "${DINGTALK_CARD_TEMPLATE_ID:-}"
       DINGTALK_TECH_CONVERSATIONS: "${DINGTALK_TECH_CONVERSATIONS:-}"
       DINGTALK_FINANCE_CONVERSATIONS: "${DINGTALK_FINANCE_CONVERSATIONS:-}"
@@ -136,25 +171,25 @@ services:
       DINGTALK_FINANCE_APPROVAL_CONVERSATION: "${DINGTALK_FINANCE_APPROVAL_CONVERSATION:-}"
       TECH_APPROVERS: "${TECH_APPROVERS:-}"
       FINANCE_APPROVERS: "${FINANCE_APPROVERS:-}"
-      CONSOLE_APPROVALS: "${CONSOLE_APPROVALS:-}"
-    ports: ["4000:4000"]
+    ports: ["${GATEWAY_BIND:-127.0.0.1}:4000:4000"]
     volumes: ["${LL_DATA_DIR:-./data}/gateway:/data"]
     networks: [edge, tech, finance]
 
   console:
     <<: *app
+    user: "1000:1000"           # owns /app in the image; writes only apps/console/dist
     working_dir: /app/apps/console
+    # The bundle carries only the gateway URL; operators sign in with their own CONSOLE_USERS token.
     command: sh -c "pnpm exec vite build && pnpm exec vite preview --host 0.0.0.0 --port 5173"
     environment:
       VITE_GATEWAY_URL: "${VITE_GATEWAY_URL:-http://localhost:4000}"
       VITE_ALLOWED_GATEWAY_ORIGINS: "${VITE_ALLOWED_GATEWAY_ORIGINS:-http://127.0.0.1:4000,http://localhost:4000}"
-      VITE_CONSOLE_TOKEN: "${CONSOLE_TOKEN:-dev-console-token}"
-    ports: ["5173:5173"]
+    ports: ["${CONSOLE_BIND:-127.0.0.1}:5173:5173"]
     networks: [edge]
 
 networks:
   edge: {}
-  tech: { internal: true }     # service-to-service only; no route to the finance side
+  tech: { internal: true }     # service-to-service only; no route out and none to the finance side
   finance: { internal: true }
-  tech-egress: {}              # outbound for proxy-tech (Gitee) and host-tech (LLM gateway)
-  finance-egress: {}           # outbound for proxy-finance (DingTalk API) and host-finance (LLM gateway)
+  tech-egress: {}              # proxy-tech (Gitee) and llm-relay-tech only
+  finance-egress: {}           # proxy-finance (DingTalk API) and llm-relay-finance only

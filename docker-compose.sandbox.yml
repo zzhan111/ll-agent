@@ -1,0 +1,54 @@
+# Opt-in overlay: real docker sandbox for the tech domain.
+#   docker compose -f docker-compose.yml -f docker-compose.sandbox.yml up -d --build
+# proxy-tech gets the host's docker socket (through the docker CLI in the image) and a git checkout to branch
+# from. Sandbox containers get no bind mounts: the base commit is streamed in with `docker cp`, results are
+# copied out and diffed by proxy-tech. They run on the internal `ll-sandbox` network, whose only other member
+# is llm-relay-sandbox (inference endpoints only, holds the LLM key).
+# Works the same on Linux and on Docker Desktop (Windows/macOS): no host paths are passed to `docker run`.
+services:
+  sandbox-image:          # builds ll-agent-sandbox:local, then exits
+    build: docker/sandbox
+    image: "${SANDBOX_IMAGE:-ll-agent-sandbox:local}"
+    entrypoint: ["node", "-e", "0"]
+    restart: "no"
+    network_mode: none
+
+  llm-relay-sandbox:
+    image: ll-agent:local
+    user: "${LL_UID:-1000}:${LL_GID:-1000}"
+    restart: unless-stopped
+    working_dir: /app
+    command: node scripts/llm-relay.mjs
+    environment:
+      PORT: 3425
+      LLM_UPSTREAM: "${SANDBOX_LLM_UPSTREAM:-${LLM_UPSTREAM:-}}"
+      LLM_API_KEY: "${LLM_API_KEY:-}"
+    networks: [sandbox, tech-egress]
+
+  proxy-tech:
+    # docker.sock is usually root:docker (Linux) or root:root (Docker Desktop); add that group.
+    group_add: ["${DOCKER_SOCKET_GID:-0}"]
+    depends_on:
+      sandbox-image: { condition: service_completed_successfully }
+      llm-relay-sandbox: { condition: service_started }
+    environment:
+      TECH_SANDBOX_MODE: docker
+      SANDBOX_IMAGE: "${SANDBOX_IMAGE:-ll-agent-sandbox:local}"
+      SANDBOX_REPO_ROOT: /sandbox-repo
+      SANDBOX_NETWORK: ll-sandbox
+      SANDBOX_LLM_BASE_URL: "http://llm-relay-sandbox:3425/v1"
+      SANDBOX_LLM_ALLOWED_HOSTS: "llm-relay-sandbox:3425"
+      SANDBOX_USER: "${SANDBOX_USER:-1000:1000}"
+      SANDBOX_MEMORY: "${SANDBOX_MEMORY:-2g}"
+      SANDBOX_CPUS: "${SANDBOX_CPUS:-2}"
+      SANDBOX_TIMEOUT_MS: "${SANDBOX_TIMEOUT_MS:-600000}"
+      SANDBOX_SCRATCH_DIR: /data/sandbox-scratch
+      DOCKER_HOST: unix:///var/run/docker.sock
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - "${SANDBOX_REPO_HOST_DIR:?set SANDBOX_REPO_HOST_DIR to a git checkout for the sandbox}:/sandbox-repo"
+
+networks:
+  sandbox:
+    name: ll-sandbox
+    internal: true

@@ -1,0 +1,15 @@
+# End-to-end test overlay (with docker-compose.sandbox.yml): a deterministic mock LLM behind the sandbox relay,
+# and proxy-tech published on loopback so scripts/e2e-docker.mjs can drive it the way host-tech does.
+services:
+  mock-llm:
+    image: ll-agent:local
+    user: "${LL_UID:-1000}:${LL_GID:-1000}"
+    working_dir: /app
+    command: node scripts/mock-llm.mjs
+    environment: { PORT: 3999 }
+    networks: [tech-egress]
+  llm-relay-sandbox:
+    environment:
+      LLM_UPSTREAM: "http://mock-llm:3999/v1"
+  proxy-tech:
+    ports: ["127.0.0.1:4101:4101"]
