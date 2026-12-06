@@ -1,51 +1,65 @@
 #!/usr/bin/env node
+// Online, consistent backup of every SQLite file under --data (default ./data, where docker-compose.yml
+// bind-mounts each service's /data). Usage: node scripts/backup-sqlite.mjs [--data DIR] [--out DIR]
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync } from "node:fs";
 import { createRequire } from "node:module";
-import { existsSync, mkdirSync, readdirSync, statSync } from "node:fs";
-import { dirname, join, relative } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
 
-const require = createRequire(import.meta.url);
-const Database = require("better-sqlite3");
-
-const args = process.argv.slice(2);
-const argVal = (flag) => {
-  const i = args.indexOf(flag);
-  return i >= 0 ? args[i + 1] : undefined;
-};
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
-const dataDir = argVal("--data") ?? join(root, "data");
-const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-const outDir = argVal("--out") ?? join(root, "backups", stamp);
+// better-sqlite3 is a dependency of the kernel package, not of the workspace root (pnpm keeps them apart).
+const Database = createRequire(join(root, "packages/durable-kernel/package.json"))("better-sqlite3");
 
-if (!existsSync(dataDir)) {
+const { values } = parseArgs({ options: { data: { type: "string" }, out: { type: "string" } } });
+const dataDir = resolve(values.data ?? join(root, "data"));
+const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+const outDir = resolve(values.out ?? join(root, "backups", stamp));
+
+if (!existsSync(dataDir) || !lstatSync(dataDir).isDirectory()) {
   console.error(`Data directory does not exist: ${dataDir}`);
   process.exit(1);
 }
 
+/** Regular *.sqlite files only; symlinks (files or directories) are skipped, never followed. */
 function walkSqlite(dir) {
   const files = [];
   for (const entry of readdirSync(dir)) {
     const full = join(dir, entry);
-    const st = statSync(full);
+    const st = lstatSync(full);
+    if (st.isSymbolicLink()) continue;
     if (st.isDirectory()) files.push(...walkSqlite(full));
-    else if (entry.endsWith(".sqlite")) files.push(full);
+    else if (st.isFile() && entry.endsWith(".sqlite")) files.push(full);
   }
   return files;
 }
 
 const files = walkSqlite(dataDir);
-mkdirSync(outDir, { recursive: true });
+if (files.length === 0) {
+  console.error(`No SQLite databases found under ${dataDir}`);
+  process.exit(2);
+}
+mkdirSync(outDir, { recursive: true, mode: 0o700 });
+chmodSync(outDir, 0o700);
 
+let failed = 0;
 for (const srcPath of files) {
   const rel = relative(dataDir, srcPath);
   const dstPath = join(outDir, rel);
-  mkdirSync(dirname(dstPath), { recursive: true });
-  const db = new Database(srcPath, { readonly: true });
+  mkdirSync(dirname(dstPath), { recursive: true, mode: 0o700 });
+  let db;
   try {
+    // Not readonly: a WAL database needs its -shm; the backup API only reads pages. busy timeout for live writers.
+    db = new Database(srcPath, { fileMustExist: true, timeout: 10_000 });
     await db.backup(dstPath);
-    console.log(`backed up ${rel} -> ${dstPath}`);
+    chmodSync(dstPath, 0o600);
+    console.log(`backed up ${rel}`);
+  } catch (e) {
+    failed++;
+    console.error(`FAILED ${rel}: ${e.message}`);
   } finally {
-    db.close();
+    db?.close();
   }
 }
-console.log(`Done: ${files.length} SQLite database(s) backed up to ${outDir}`);
+console.log(`Done: ${files.length - failed}/${files.length} SQLite database(s) backed up to ${outDir}`);
+process.exit(failed ? 3 : 0);

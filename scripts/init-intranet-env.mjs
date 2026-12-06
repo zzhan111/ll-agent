@@ -1,17 +1,23 @@
 #!/usr/bin/env node
 import { hkdfSync, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
 
-const args = process.argv.slice(2);
-const argVal = (flag) => {
-  const i = args.indexOf(flag);
-  return i >= 0 ? args[i + 1] : undefined;
-};
-const force = args.includes("--force");
+const { values } = parseArgs({ options: { out: { type: "string" }, force: { type: "boolean", default: false } } });
+const force = values.force;
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
-const outPath = argVal("--out") ?? join(root, ".env");
+const outPath = values.out ?? join(root, ".env");
+
+// The image is built with `COPY . .`: a .env that is not docker-ignored would ship every secret in every image.
+for (const f of [".dockerignore", ".gitignore"]) {
+  const lines = existsSync(join(root, f)) ? readFileSync(join(root, f), "utf8").split(/\r?\n/).map((l) => l.trim()) : [];
+  if (!lines.includes(".env")) {
+    console.error(`Refusing to write secrets: ${f} does not exclude .env`);
+    process.exit(1);
+  }
+}
 
 if (existsSync(outPath) && !force) {
   console.error(`Refusing to overwrite existing ${outPath} (pass --force to overwrite)`);
@@ -42,24 +48,43 @@ DINGTALK_MODE=fixture
 DINGTALK_CLIENT_ID=
 DINGTALK_CLIENT_SECRET=
 DINGTALK_CORP_ID=
+DINGTALK_API_BASE=https://api.dingtalk.com
+DINGTALK_CARD_TEMPLATE_ID=
+# inbound allowlist (live: only these conversations may start tasks)
 DINGTALK_TECH_CONVERSATIONS=
+DINGTALK_FINANCE_CONVERSATIONS=
+# approval cards are delivered to these groups (openConversationId)
+DINGTALK_TECH_APPROVAL_CONVERSATION=
+DINGTALK_FINANCE_APPROVAL_CONVERSATION=
+# required in live mode; an empty list means nobody can approve from DingTalk
 TECH_APPROVERS=
 FINANCE_APPROVERS=
+# live: console approvals are off unless set to "enabled"
+CONSOLE_APPROVALS=
 
 # --- Tech domain: Gitee & sandbox ---
 GITEE_MODE=fixture
 GITEE_OWNER=
 GITEE_REPO=
+GITEE_API_BASE=https://gitee.com/api/v5
 GIT_TOKEN=
 TECH_SANDBOX_MODE=fixture
 SANDBOX_LLM_BASE_URL=http://127.0.0.1:3425/v1
+SANDBOX_IMAGE=
+SANDBOX_REPO_ROOT=
+SANDBOX_WORKTREE_ROOT=
 
 # --- Finance domain: zero-modification CSV/TSV ledgers ---
-FINANCE_DATA_MODE=live
+FINANCE_DATA_MODE=fixture
 FINANCE_LEDGER_DIR=/ledger
+FINANCE_LEDGER_HOST_DIR=./examples/finance-ledger
 FINANCE_DINGTALK_MODE=fixture
 DINGTALK_APP_KEY=
 DINGTALK_APP_SECRET=
+DINGTALK_ROBOT_CODE=
+
+# --- SQLite data root on the host (bind-mounted per service; back up with scripts/backup-sqlite.mjs) ---
+LL_DATA_DIR=./data
 
 # --- Domestic cloud LLM via intranet OpenAI-compatible gateway ---
 LLM_MODE=mock
@@ -74,4 +99,5 @@ VITE_ALLOWED_GATEWAY_ORIGINS=http://127.0.0.1:4000,http://localhost:4000
 
 mkdirSync(dirname(outPath), { recursive: true });
 writeFileSync(outPath, content, { mode: 0o600 });
+chmodSync(outPath, 0o600); // `mode` only applies to newly created files (--force overwrite)
 console.log(`Wrote intranet env config to ${outPath}`);
