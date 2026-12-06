@@ -17,7 +17,7 @@ const TOKEN = "host-finance-token";
 const dirs: string[] = [];
 
 afterEach(() => {
-  while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
+  while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
 });
 
 describe("finance zero-modification CSV/TSV ledger", () => {

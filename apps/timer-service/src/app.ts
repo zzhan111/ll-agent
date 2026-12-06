@@ -1,3 +1,4 @@
+import { createHash, timingSafeEqual } from "node:crypto";
 import { Hono } from "hono";
 import type { TimerService } from "./service.js";
 
@@ -6,7 +7,7 @@ export function createTimerApp(svc: TimerService, opts: { token: string }) {
   app.get("/health", (c) => c.json({ ok: true }));
   app.use("*", async (c, next) => {
     if (c.req.path === "/health") return next();
-    if ((c.req.header("authorization") ?? "") !== `Bearer ${opts.token}`) return c.json({ ok: false, error: "unauthorized" }, 401);
+    if (!bearerMatches(c.req.header("authorization"), opts.token)) return c.json({ ok: false, error: "unauthorized" }, 401);
     return next();
   });
 
@@ -42,4 +43,10 @@ export function createTimerApp(svc: TimerService, opts: { token: string }) {
     return t ? c.json({ ok: true, timer: t }) : c.json({ ok: false, error: "not found" }, 404);
   });
   return app;
+}
+
+/** Constant-time `Authorization: Bearer <token>` check. */
+function bearerMatches(header: string | undefined, token: string): boolean {
+  const h = (s: string) => createHash("sha256").update(s).digest();
+  return !!token && timingSafeEqual(h(header ?? ""), h(`Bearer ${token}`));
 }

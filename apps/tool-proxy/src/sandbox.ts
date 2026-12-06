@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, rmSync } from "node:fs";
 import { isIP } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -34,7 +34,7 @@ export const PROTECTED_PATH_PATTERNS = [
 ];
 
 const FORBIDDEN_SANDBOX_ENV_RE =
-  /^(GIT_TOKEN|GITEE_|APPROVAL_SECRET|ADMIN_TOKEN|INTERNAL_TOKEN|CONSOLE_TOKEN|DINGTALK_|WECOM_|ERP_|SENTRY_|VAULT_|HOST_TOKEN|LLM_API_KEY|OPENAI_)|(SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY|ACCESS_KEY|CREDENTIALS?)$/i;
+  /^(GIT_TOKEN|GITEE_|APPROVAL_SECRET|ADMIN_TOKEN|INTERNAL_TOKEN|CONSOLE_TOKEN|CONSOLE_USERS|DINGTALK_|WECOM_|ERP_|SENTRY_|VAULT_|HOST_TOKEN|LLM_API_KEY|OPENAI_)|(SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY|ACCESS_KEY|CREDENTIALS?)$/i;
 
 /** Compose service names of the control plane; the sandbox's LLM endpoint may never be one of them. */
 const CONTROL_PLANE_HOSTS = new Set(["gateway", "proxy-tech", "proxy-finance", "timer", "host-tech", "host-finance", "console"]);
@@ -140,7 +140,10 @@ export function assertInferenceOnlyUrl(rawUrl: string, allowedHosts?: string[]):
     }
   }
   const ip = hostname.replace(/^\[|\]$/g, "");
-  if (isIP(ip) && (/^169\.254\./.test(ip) || /^fe80:/i.test(ip) || ip === "0.0.0.0" || ip === "::")) {
+  // IPv4-mapped IPv6 (::ffff:169.254.169.254 is normalised by URL to ::ffff:a9fe:a9fe) counts as its IPv4 form.
+  const mapped = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(ip);
+  const v4 = mapped ? [parseInt(mapped[1]!, 16) >> 8, parseInt(mapped[1]!, 16) & 255, parseInt(mapped[2]!, 16) >> 8, parseInt(mapped[2]!, 16) & 255].join(".") : ip;
+  if (isIP(ip) && (/^169\.254\./.test(v4) || /^fe80:/i.test(ip) || v4 === "0.0.0.0" || ip === "::")) {
     throw new ToolError("UNSAFE_LLM_PROXY_URL", `link-local / metadata address refused: ${u.host}`, 400);
   }
   return `${u.protocol}//${host}/${segs.join("/")}`;
@@ -309,24 +312,73 @@ export function assertSafeBaseRef(ref: string): string {
   return ref;
 }
 
-/** Rewrites every tar header's owner to uid:gid (git archive writes root), so a non-root sandbox can edit the files. */
-export function chownTar(tar: Buffer, uid: number, gid: number): Buffer {
-  const out = Buffer.from(tar);
-  const oct = (n: number, len: number) => n.toString(8).padStart(len - 1, "0") + "\0";
-  for (let off = 0; off + 512 <= out.length; ) {
-    const header = out.subarray(off, off + 512);
+/** Rewrites every ustar header in place (fixing its checksum). Stops at the end-of-archive block. */
+function rewriteTarHeaders(tar: Buffer, edit: (header: Buffer) => void): Buffer {
+  for (let off = 0; off + 512 <= tar.length; ) {
+    const header = tar.subarray(off, off + 512);
     if (header.every((b) => b === 0)) break;
     const size = parseInt(header.subarray(124, 136).toString("ascii").replace(/\0.*$/, "").trim() || "0", 8);
-    header.write(oct(uid, 8), 108, "ascii");
-    header.write(oct(gid, 8), 116, "ascii");
-    header.fill(0, 265, 329); // uname/gname: numeric ids only
+    edit(header);
     header.fill(0x20, 148, 156);
     let sum = 0;
     for (const b of header) sum += b;
     header.write(sum.toString(8).padStart(6, "0") + "\0 ", 148, "ascii");
     off += 512 + Math.ceil(size / 512) * 512;
   }
-  return out;
+  return tar;
+}
+const oct = (n: number, len: number) => n.toString(8).padStart(len - 1, "0") + "\0";
+/** Largest id an ustar 8-byte numeric field holds. */
+const MAX_TAR_ID = 0o7777777;
+
+/** Sets every entry's owner to uid:gid in place (git archive writes root), so a non-root sandbox can edit the files. */
+export function chownTar(tar: Buffer, uid: number, gid: number): Buffer {
+  if (!(uid >= 0 && uid <= MAX_TAR_ID && gid >= 0 && gid <= MAX_TAR_ID)) throw new Error(`uid/gid out of tar range: ${uid}:${gid}`);
+  return rewriteTarHeaders(tar, (h) => {
+    h.write(oct(uid, 8), 108, "ascii");
+    h.write(oct(gid, 8), 116, "ascii");
+    h.fill(0, 265, 329); // uname/gname: numeric ids only
+  });
+}
+
+/**
+ * Normalises modes in a tar copied out of a sandbox: directories 0755, files 0644 (0755 if any exec bit). A
+ * sandbox can chmod its own files to 0500 or 0000; without this the host could not extract or delete the copy.
+ */
+export function normalizeTarModes(tar: Buffer): Buffer {
+  return rewriteTarHeaders(tar, (h) => {
+    const type = String.fromCharCode(h[156] || 0x30);
+    if (type === "x" || type === "g") return; // pax extension headers
+    const mode = parseInt(h.subarray(100, 108).toString("ascii").replace(/\0.*$/, "").trim() || "0", 8);
+    h.write(oct(type === "5" ? 0o755 : mode & 0o111 ? 0o755 : 0o644, 8), 100, "ascii");
+  });
+}
+
+/** rm -rf that also works on a tree containing directories we lack write or search permission on. */
+export function forceRemove(path: string) {
+  try {
+    rmSync(path, { recursive: true, force: true });
+    return;
+  } catch (e) {
+    if (!["EACCES", "EPERM", "ENOTEMPTY"].includes((e as NodeJS.ErrnoException).code ?? "")) throw e;
+  }
+  const open = (p: string) => {
+    let st: ReturnType<typeof lstatSync>;
+    try {
+      st = lstatSync(p);
+    } catch {
+      return;
+    }
+    if (!st.isDirectory()) return; // never follows symlinks
+    try {
+      chmodSync(p, 0o700);
+    } catch {
+      /* not ours: the rmSync below reports it */
+    }
+    for (const n of readdirSync(p)) open(join(p, n));
+  };
+  open(path);
+  rmSync(path, { recursive: true, force: true });
 }
 
 /** Tar archive holding just the `./` directory entry, so the workspace root itself gets the sandbox owner. */
@@ -395,7 +447,8 @@ export function createDockerSandboxDriver(opts: DockerSandboxOptions): SandboxDr
   const scratch = opts.scratchDir ?? join(tmpdir(), "ll-sandbox");
   const user = opts.user ?? "1000:1000";
   const [uid, gid] = user.split(":").map(Number) as [number, number];
-  if (!/^\d+:\d+$/.test(user) || uid === 0) throw new Error(`sandbox user must be a numeric non-root uid:gid, got ${user}`);
+  if (!/^\d+:\d+$/.test(user) || uid === 0 || uid > MAX_TAR_ID || gid > MAX_TAR_ID)
+    throw new Error(`sandbox user must be a numeric non-root uid:gid (ids up to ${MAX_TAR_ID}), got ${user}`);
   const outDir = (id: string) => join(scratch, id);
   const indexFile = (id: string) => join(scratch, `${id}.index`);
 
@@ -417,10 +470,15 @@ export function createDockerSandboxDriver(opts: DockerSandboxOptions): SandboxDr
       o,
     );
 
+  /** Host-side files of one job: the copied-out tree, the temporary index, and a lock a crashed git may leave. */
+  const removeScratch = (id: string) => {
+    forceRemove(outDir(id));
+    rmSync(indexFile(id), { force: true });
+    rmSync(`${indexFile(id)}.lock`, { force: true });
+  };
   async function cleanup(id: string) {
     await exec("docker", ["rm", "-f", "-v", id]).catch(() => null);
-    rmSync(outDir(id), { recursive: true, force: true });
-    rmSync(indexFile(id), { force: true });
+    removeScratch(id);
   }
 
   async function collect(id: string, input: SandboxRunInput): Promise<SandboxDriverResult> {
@@ -429,20 +487,30 @@ export function createDockerSandboxDriver(opts: DockerSandboxOptions): SandboxDr
     if (!/^[0-9a-f]{40,64}$/.test(baseSha)) throw new ToolError("SANDBOX_HOST_ERROR", "sandbox container has no base commit label", 502);
 
     const waited = await exec("docker", ["wait", id], { timeoutMs });
-    if (waited.timedOut || waited.code !== 0) {
+    if (waited.timedOut) {
       await exec("docker", ["kill", id]).catch(() => null);
       throw new ToolError("SANDBOX_TIMEOUT", `sandbox container ${id} did not finish in ${timeoutMs}ms`, 504);
     }
+    if (waited.code !== 0) throw new ToolError("SANDBOX_HOST_ERROR", `docker wait ${id} failed (${waited.code}): ${waited.stderr.slice(0, 300)}`, 502);
     const exitCode = Number(waited.stdout.trim());
     const logs = await must("docker", ["logs", id], { maxBytes: 16 * 1024 * 1024 });
     if (exitCode !== 0) throw new ToolError("SANDBOX_FAILED", `sandbox exited with code ${exitCode}`, 502);
     const report = parseContainerReport(logs.stdout);
-    const rounds = checkedRounds(report.rounds);
+    const checksSummary = String(report.checksSummary ?? "unknown").slice(0, 2000);
+    const reported = Number(report.rounds ?? 1);
+    if (Number.isInteger(reported) && reported > MAX_LOCAL_CHECK_ROUNDS) {
+      // Fuse tripped: nothing is copied out or committed; the runner records the checks and fails the job.
+      return { containerId: id, candidateSha: baseSha, baseSha, changedFiles: [], diffSummary: "not collected (check fuse tripped)", checksSummary, rounds: reported };
+    }
+    const rounds = checkedRounds(reported);
 
+    // Copy out as a tar stream with normalised modes: `docker cp <id>:<dir> <hostdir>` itself fails on a 0500
+    // directory made by the sandbox, and would leave a tree the non-root proxy cannot delete.
     const out = outDir(id);
-    rmSync(out, { recursive: true, force: true });
+    removeScratch(id);
     mkdirSync(out, { recursive: true });
-    await must("docker", ["cp", `${id}:/workspace/.`, out], { timeoutMs: 120_000 });
+    const copied = await must("docker", ["cp", `${id}:/workspace/.`, "-"], { timeoutMs: 120_000, maxBytes: 512 * 1024 * 1024 });
+    await must("tar", ["-x", "-f", "-", "-C", out, "--no-same-owner", "--no-same-permissions"], { input: normalizeTarModes(copied.raw), timeoutMs: 120_000 });
 
     const env = { GIT_INDEX_FILE: indexFile(id) };
     const wt = ["--work-tree", out];
@@ -481,7 +549,7 @@ export function createDockerSandboxDriver(opts: DockerSandboxOptions): SandboxDr
       baseSha,
       changedFiles,
       diffSummary,
-      checksSummary: String(report.checksSummary ?? "unknown").slice(0, 2000),
+      checksSummary,
       rounds,
     };
   }
@@ -522,7 +590,12 @@ export function createDockerSandboxDriver(opts: DockerSandboxOptions): SandboxDr
         await cleanup(containerId);
         return null;
       }
-      if (inspect.stdout.trim() === "created") await must("docker", ["start", containerId]);
+      // "created": the proxy died before or while copying the base commit in, so the container never ran.
+      // Discard it and let the runner relaunch cleanly instead of starting it on a partial workspace.
+      if (inspect.stdout.trim() === "created") {
+        await cleanup(containerId);
+        return null;
+      }
       return collect(containerId, input);
     },
     async publish(result) {
@@ -558,7 +631,7 @@ export class SandboxRunner {
       log?: (m: string) => void;
     },
   ) {
-    this.llmProxyUrl = assertInferenceOnlyUrl(opts.llmProxyUrl ?? "http://127.0.0.1:8080/v1", opts.llmAllowedHosts);
+    this.llmProxyUrl = assertInferenceOnlyUrl(opts.llmProxyUrl ?? "http://127.0.0.1:3425/v1", opts.llmAllowedHosts);
     this.driver = opts.driver ?? createFixtureSandboxDriver();
     this.clock = opts.clock ?? Date.now;
     this.log = opts.log ?? ((m) => console.error(m));

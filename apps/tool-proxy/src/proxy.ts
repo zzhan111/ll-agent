@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 import { Hono } from "hono";
 import { canonicalJson, parseApprovalProofExpiry, verifyApprovalProof } from "@ll/durable-kernel";
 import { FINANCE_FORBIDDEN_TAGS, TOOLS_BY_DOMAIN, type Domain, type ProxyTool, type TimerClient } from "./tools.js";
@@ -13,6 +13,20 @@ export interface Caller {
   name: string;
   /** Optional per-caller allowlist (RBAC). Omit = every tool of this proxy's domain. */
   allow?: string[];
+}
+
+const digest = (s: string) => createHash("sha256").update(s, "utf8").digest();
+/** Constant-time token comparison; empty never matches. */
+const tokenEquals = (given: string, expected: string | undefined) =>
+  !!given && !!expected && timingSafeEqual(digest(given), digest(expected));
+/**
+ * Constant-time caller lookup over own entries only: "toString", "constructor" or "__proto__" are just wrong
+ * tokens, never Object.prototype members.
+ */
+function findCaller(callers: Record<string, Caller>, token: string): Caller | undefined {
+  let hit: Caller | undefined;
+  for (const [tok, caller] of Object.entries(callers)) if (tokenEquals(token, tok) && !hit) hit = caller;
+  return hit;
 }
 
 export interface ProxyConfig {
@@ -59,7 +73,7 @@ export function createProxyApp(cfg: ProxyConfig) {
   app.post("/v1/tools/:name", async (c) => {
     const name = c.req.param("name");
     const token = bearer(c);
-    const caller = cfg.callers[token];
+    const caller = findCaller(cfg.callers, token);
     const taskId = c.req.header("x-task-id") ?? "";
     if (!caller) {
       const m = /^llht_(tech|finance)_/.exec(token);
@@ -184,14 +198,14 @@ export function createProxyApp(cfg: ProxyConfig) {
 
   // Console-only introspection of the mock outside world.
   app.get("/v1/_world", (c) => {
-    if (!cfg.adminToken || bearer(c) !== cfg.adminToken) return err(c, 401, "UNAUTHENTICATED", "admin token required");
+    if (!tokenEquals(bearer(c), cfg.adminToken)) return err(c, 401, "UNAUTHENTICATED", "admin token required");
     const taskId = c.req.query("taskId") || undefined;
     return c.json({ domain: cfg.domain, effects: cfg.db.world(taskId), calls: taskId ? [] : cfg.db.callLog().slice(-100) });
   });
 
   // Gateway-only: the host-verified sandbox result behind an approval card (changed files, checks), never LLM text.
   app.get("/v1/_sandbox/:taskId/:sha", (c) => {
-    if (!cfg.adminToken || bearer(c) !== cfg.adminToken) return err(c, 401, "UNAUTHENTICATED", "admin token required");
+    if (!tokenEquals(bearer(c), cfg.adminToken)) return err(c, 401, "UNAUTHENTICATED", "admin token required");
     const ev = cfg.db.sandboxEvidence(c.req.param("taskId"), c.req.param("sha"));
     return ev ? c.json({ ok: true, ...ev }) : err(c, 404, "NOT_FOUND", "no finished sandbox job for this task and sha");
   });

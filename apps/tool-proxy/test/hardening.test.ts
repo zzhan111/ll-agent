@@ -1,6 +1,6 @@
 import { approvalProof } from "@ll/durable-kernel";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -14,6 +14,7 @@ import {
   createLiveGiteeAdapter,
   createProxyApp,
   defaultExec,
+  forceRemove,
   ProxyDb,
   resolveProxyEnv,
   sandboxContainerId,
@@ -32,7 +33,7 @@ const tmp = (p: string) => {
   return d;
 };
 afterEach(() => {
-  while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
+  while (dirs.length) forceRemove(dirs.pop()!); // fake containers may hold 0500 directories
 });
 
 describe("owned_paths fence: spelling and location bypasses (B1)", () => {
@@ -74,6 +75,8 @@ describe("inference-only LLM URL (M1)", () => {
     "http://gateway.:4000/v1",
     "http://proxy-tech.ll-agent_tech:4101/v1",
     "http://169.254.169.254/v1",
+    "http://[::ffff:169.254.169.254]/v1",
+    "http://[::ffff:0:0]/v1",
   ])("%s is refused", (u) => {
     expect(() => assertInferenceOnlyUrl(u)).toThrow(expect.objectContaining({ code: "UNSAFE_LLM_PROXY_URL" }));
   });
@@ -200,6 +203,7 @@ function fakeDocker(act: (workspace: string) => void, report: unknown = { checks
   const calls: string[][] = [];
   const root = tmp("fake-docker-");
   const containers = new Map<string, { dir: string; base: string; state: string }>();
+  const inputs: Buffer[] = [];
   const ok = (stdout = "") => ({ code: 0, stdout, stderr: "", raw: Buffer.from(stdout) });
   const exec: ExecFn = async (cmd, args, o) => {
     if (cmd !== "docker") return defaultExec(cmd, args, o);
@@ -218,13 +222,15 @@ function fakeDocker(act: (workspace: string) => void, report: unknown = { checks
     if (sub === "rm") return (containers.delete(name), ok());
     if (!c) return { code: 1, stdout: "", stderr: "No such container", raw: Buffer.alloc(0) };
     if (sub === "cp" && args[1] === "-a") {
+      inputs.push(Buffer.from(o!.input!));
       execFileSync("tar", ["-x", "-C", join(c.dir, "workspace")], { input: o!.input });
       return ok();
     }
-    if (sub === "cp") {
-      execFileSync("cp", ["-a", join(c.dir, "workspace") + "/.", args[2]!]);
-      return ok();
+    if (sub === "cp" && args[2] === "-") {
+      const raw = execFileSync("tar", ["-c", "-f", "-", "-C", join(c.dir, "workspace"), "."], { maxBuffer: 64 * 1024 * 1024 });
+      return { code: 0, stdout: "", stderr: "", raw };
     }
+    if (sub === "cp") throw new Error(`unexpected docker cp ${args.join(" ")}`);
     if (sub === "start") {
       act(join(c.dir, "workspace"));
       c.state = "exited";
@@ -235,7 +241,7 @@ function fakeDocker(act: (workspace: string) => void, report: unknown = { checks
     if (sub === "logs") return ok(`building...\n${typeof report === "string" ? report : JSON.stringify(report)}\n`);
     return ok();
   };
-  return { exec, calls, containers };
+  return { exec, calls, containers, inputs };
 }
 
 describe("docker sandbox driver: host-side isolation (B1, R2-B1)", () => {
@@ -264,14 +270,18 @@ describe("docker sandbox driver: host-side isolation (B1, R2-B1)", () => {
 
   it("archive files are owned by the sandbox user, not root", async () => {
     const repo = gitRepo();
-    let owner = -1;
-    const { exec } = fakeDocker((ws) => {
-      const tarOut = execFileSync("tar", ["-tvf", "-"], { input: execFileSync("tar", ["-c", "--numeric-owner", "-C", ws, "src/a.ts"]) }).toString();
-      owner = Number(/\s(\d+)\/\d+\s/.exec(tarOut)?.[1]);
-      writeFileSync(join(ws, "src/a.ts"), "y\n");
-    });
+    const { exec, inputs } = fakeDocker((ws) => writeFileSync(join(ws, "src/a.ts"), "y\n"));
     await run(repo, exec);
-    expect([1000, process.getuid?.()]).toContain(owner);
+    const tar = inputs[0]!;
+    const owners = new Set<string>();
+    for (let off = 0; off + 512 <= tar.length; ) {
+      const h = tar.subarray(off, off + 512);
+      if (h.every((b) => b === 0)) break;
+      const field = (a: number, b: number) => h.subarray(a, b).toString("ascii").replace(/\0.*$/, "").trim();
+      owners.add(`${parseInt(field(108, 116), 8)}:${parseInt(field(116, 124), 8)}`);
+      off += 512 + Math.ceil(parseInt(field(124, 136) || "0", 8) / 512) * 512;
+    }
+    expect([...owners]).toEqual(["1000:1000"]);
   });
 
   it("ignores the container's self-reported changedFiles: a hidden protected edit is caught", async () => {
@@ -286,7 +296,7 @@ describe("docker sandbox driver: host-side isolation (B1, R2-B1)", () => {
     expect(execFileSync("git", ["-C", repo, "for-each-ref", "refs/ll-sandbox"], { encoding: "utf8" })).toBe("");
   });
 
-  it("refuses symlinks planted inside owned paths, and files named like pathspec magic are taken literally", async () => {
+  it.skipIf(process.platform === "win32")("refuses symlinks planted inside owned paths, and files named like pathspec magic are taken literally", async () => {
     const repo = gitRepo();
     const { exec } = fakeDocker((ws) => symlinkSync("/etc/passwd", join(ws, "src/link.ts")));
     await expect(run(repo, exec)).rejects.toMatchObject({ code: "OWNED_PATHS_VIOLATION", message: expect.stringMatching(/symlink/) });
@@ -338,6 +348,76 @@ describe("docker sandbox driver: host-side isolation (B1, R2-B1)", () => {
     expect(containers.size).toBe(0);
   });
 
+  it.skipIf(process.platform === "win32")("a sandbox that chmods its files 0500/0400 can neither break the copy-out nor leave undeletable scratch (R3-B3)", async () => {
+    const repo = gitRepo();
+    const scratch = tmp("sb-scratch-");
+    const { exec } = fakeDocker((ws) => {
+      mkdirSync(join(ws, "src/ro"));
+      writeFileSync(join(ws, "src/ro/f.ts"), "export const f = 1;\n");
+      chmodSync(join(ws, "src/ro/f.ts"), 0o400);
+      chmodSync(join(ws, "src/ro"), 0o500);
+    });
+    const db = new ProxyDb(":memory:");
+    const r = await new SandboxRunner({ db, log: () => {}, driver: createDockerSandboxDriver({ image: "sb:1", repoRoot: repo, scratchDir: scratch, exec }) }).runBlueprint(input);
+    expect(r.changedFiles).toEqual(["src/ro/f.ts"]);
+    expect(execFileSync("git", ["-C", repo, "show", `${r.candidateSha}:src/ro/f.ts`], { encoding: "utf8" })).toBe("export const f = 1;\n");
+    expect(readdirSync(scratch)).toEqual([]);
+  });
+
+  it("a container left in 'created' by a crash mid-copy is discarded and relaunched, never started (R3-B3)", async () => {
+    const repo = gitRepo();
+    const scratch = tmp("sb-scratch-");
+    const { exec, calls, containers } = fakeDocker((ws) => writeFileSync(join(ws, "src/a.ts"), "export const a = 4;\n"));
+    const db = new ProxyDb(":memory:");
+    // process 1 dies while streaming the base commit in: the container exists but is empty and never ran
+    let copying = false;
+    const dies: ExecFn = (cmd, args, o) => (cmd === "docker" && args[0] === "cp" && args[1] === "-a" ? ((copying = true), new Promise(() => {})) : exec(cmd, args, o));
+    void new SandboxRunner({ db, driver: createDockerSandboxDriver({ image: "sb:1", repoRoot: repo, scratchDir: scratch, exec: dies }) }).runBlueprint(input);
+    for (let i = 0; i < 100 && !copying; i++) await new Promise((r) => setTimeout(r, 20));
+    expect([...containers.values()][0]!.state).toBe("created");
+    const r = await new SandboxRunner({ db, log: () => {}, driver: createDockerSandboxDriver({ image: "sb:1", repoRoot: repo, scratchDir: scratch, exec }) }).runBlueprint(input);
+    expect(r).toMatchObject({ reattached: false, launchCount: 2, changedFiles: ["src/a.ts"] });
+    const reattach = calls.findIndex((c) => c[0] === "inspect");
+    expect(calls[reattach + 1]![0]).toBe("rm"); // the half-filled container is removed, not started
+    expect(calls.filter((c) => c[0] === "create")).toHaveLength(2);
+    expect(calls.filter((c) => c[0] === "start")).toHaveLength(1);
+  });
+
+  it("a git index.lock left by a crash does not wedge the re-attach (R3-B3)", async () => {
+    const repo = gitRepo();
+    const scratch = tmp("sb-scratch-");
+    const { exec, calls } = fakeDocker((ws) => writeFileSync(join(ws, "src/a.ts"), "export const a = 5;\n"));
+    const db = new ProxyDb(":memory:");
+    const hanging: ExecFn = (cmd, args, o) => (cmd === "docker" && args[0] === "wait" ? new Promise(() => {}) : exec(cmd, args, o));
+    void new SandboxRunner({ db, driver: createDockerSandboxDriver({ image: "sb:1", repoRoot: repo, scratchDir: scratch, exec: hanging }) }).runBlueprint(input);
+    for (let i = 0; i < 100 && !calls.some((c) => c[0] === "start"); i++) await new Promise((r) => setTimeout(r, 20));
+    writeFileSync(join(scratch, `${sandboxContainerId(input.idemKey)}.index.lock`), "");
+    const r = await new SandboxRunner({ db, log: () => {}, driver: createDockerSandboxDriver({ image: "sb:1", repoRoot: repo, scratchDir: scratch, exec }) }).runBlueprint(input);
+    expect(r).toMatchObject({ reattached: true, changedFiles: ["src/a.ts"] });
+    expect(readdirSync(scratch)).toEqual([]);
+  });
+
+  it("a tripped check fuse keeps the reported checks on the job and writes no ref (R3-M5)", async () => {
+    const repo = gitRepo();
+    const { exec } = fakeDocker((ws) => writeFileSync(join(ws, "src/a.ts"), "x\n"), { checksSummary: "test ✘ (3 rounds)", rounds: 3 });
+    const db = new ProxyDb(":memory:");
+    const p = new SandboxRunner({ db, log: () => {}, driver: createDockerSandboxDriver({ image: "sb:1", repoRoot: repo, scratchDir: tmp("s-"), exec }) }).runBlueprint(input);
+    await expect(p).rejects.toMatchObject({ code: "CHECK_FUSE_TRIPPED", status: 429 });
+    const job = db.getSandboxJob(input.idemKey)!;
+    expect(job.status).toBe("FAILED");
+    expect(JSON.parse(job.checks_json!)).toEqual({ summary: "test ✘ (3 rounds)", rounds: 3 });
+    expect(execFileSync("git", ["-C", repo, "for-each-ref", "refs/ll-sandbox"], { encoding: "utf8" })).toBe("");
+  });
+
+  it("docker wait failing for a reason other than the deadline is a 502 host error, not a timeout (R3-M5)", async () => {
+    const repo = gitRepo();
+    const { exec } = fakeDocker(() => {});
+    const broken: ExecFn = (cmd, args, o) =>
+      cmd === "docker" && args[0] === "wait" ? Promise.resolve({ code: 1, stdout: "", stderr: "Error response from daemon: No such container", raw: Buffer.alloc(0) }) : exec(cmd, args, o);
+    const p = new SandboxRunner({ db: new ProxyDb(":memory:"), log: () => {}, driver: createDockerSandboxDriver({ image: "sb:1", repoRoot: repo, scratchDir: tmp("s-"), exec: broken }) }).runBlueprint(input);
+    await expect(p).rejects.toMatchObject({ code: "SANDBOX_HOST_ERROR", status: 502 });
+  });
+
   it("a DONE row whose container survived a crash is cleaned up on the next call", async () => {
     const db = new ProxyDb(":memory:");
     const cleaned: string[] = [];
@@ -351,12 +431,12 @@ describe("docker sandbox driver: host-side isolation (B1, R2-B1)", () => {
 
 describe("host command runner (R2-B2)", () => {
   it("a timeout resolves with timedOut/124 instead of rejecting", async () => {
-    const r = await defaultExec("sleep", ["5"], { timeoutMs: 100 });
+    const r = await defaultExec(process.execPath, ["-e", "setTimeout(() => {}, 5000)"], { timeoutMs: 100 });
     expect(r).toMatchObject({ code: 124, timedOut: true });
   });
   it("a missing binary is a ToolError, oversized output is a ToolError", async () => {
     await expect(defaultExec("definitely-not-a-binary-xyz", [])).rejects.toMatchObject({ code: "SANDBOX_TOOL_MISSING", status: 502 });
-    await expect(defaultExec("head", ["-c", "5000", "/dev/zero"], { maxBytes: 1000 })).rejects.toMatchObject({ code: "SANDBOX_OUTPUT_TOO_LARGE" });
+    await expect(defaultExec(process.execPath, ["-e", "process.stdout.write('x'.repeat(5000))"], { maxBytes: 1000 })).rejects.toMatchObject({ code: "SANDBOX_OUTPUT_TOO_LARGE" });
   });
   it("a docker wait timeout becomes 504 SANDBOX_TIMEOUT through the proxy, and the idem row is not left IN_FLIGHT", async () => {
     const repo = gitRepo();
@@ -551,7 +631,7 @@ describe("CSV/TSV ledger edge cases (M5)", () => {
     expect(l.getPurchaseOrder("@PO-2")!.amount_cny).toBe(-500);
     expect(l.getPurchaseOrder("PO-3")!.amount_cny).toBe(1280);
   });
-  it("refuses a symlinked ledger file", () => {
+  it.skipIf(process.platform === "win32")("refuses a symlinked ledger file", () => {
     const dir = tmp("ledger-");
     symlinkSync("/etc/hostname", join(dir, "vendors.csv"));
     expect(() => createFileFinanceLedger(dir).lookupVendor("x")).toThrow(expect.objectContaining({ code: "LEDGER_UNSAFE_FILE" }));
