@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   createGatewayRuntime,
+  createInboxWorker,
   createLiveDingTalkCardTransport,
   DingTalkStreamClient,
   GatewayDb,
@@ -285,5 +286,65 @@ describe("DingTalk Stream outbound client & card transport", () => {
     expect(r1.status).toBe(200);
     expect(r2.body.duplicate).toBe(true);
     expect(hosts.finance.tasks.size).toBe(1);
+  });
+
+  it("frames are ACKed once stored; a slow or failing host never loses or duplicates the message (R2-B4)", async () => {
+    const { runtime, hosts, db } = setupRuntime();
+    let t = 1_000;
+    const inbox = createInboxWorker({
+      db,
+      clock: () => t,
+      log: () => {},
+      baseDelayMs: 10,
+      handle: (kind, payload, frameId) =>
+        kind === "dingtalk.bot" ? runtime.handleDingTalkStreamMessage(payload, frameId) : runtime.handleDingTalkStreamCard(payload, frameId),
+    });
+    const acks: any[] = [];
+    const stream = new DingTalkStreamClient({
+      clientId: "app",
+      clientSecret: "s",
+      fetch: (async () => json({ endpoint: "wss://x", ticket: "t" })) as typeof fetch,
+      createWebSocket: () => ({ onmessage: null, onclose: null, onerror: null, send: (d) => acks.push(JSON.parse(d)), close: () => {} }),
+      onBotMessage: (p, h) => inbox.accept("dingtalk.bot", p, h.messageId),
+      onCardCallback: (p, h) => inbox.accept("dingtalk.card", p, h.messageId),
+      reconnectDelayMs: 0,
+    });
+    await stream.start();
+    const frame = (id: string) =>
+      JSON.stringify({
+        type: "CALLBACK",
+        headers: { messageId: id, topic: "/v1.0/im/bot/messages/get" },
+        data: JSON.stringify({ msgId: "dm-slow", conversationId: "cid-fin", msgtype: "text", text: { content: "对账 PO-1" } }),
+      });
+    hosts.finance.mode = "throw"; // host down while the first frame and its redelivery arrive
+    await stream.handleFrame(frame("f-1"));
+    await stream.handleFrame(frame("f-2"));
+    expect(acks.map((a) => a.code)).toEqual([200, 200]);
+    expect(db.listInbox()).toHaveLength(1);
+    await inbox.drain();
+    expect(db.listInbox()[0]).toMatchObject({ status: "PENDING", attempts: 1 });
+    hosts.finance.mode = "ok";
+    t += 1_000;
+    await inbox.drain();
+    expect(db.listInbox()[0]).toMatchObject({ status: "DONE", lastStatus: 200 });
+    expect(hosts.finance.tasks.size).toBe(1);
+    stream.stop();
+  });
+
+  it("a frame that cannot be stored gets a non-200 ACK so DingTalk redelivers", async () => {
+    const { db } = setupRuntime();
+    const inbox = createInboxWorker({ db, handle: async () => ({ status: 200, body: {} }) });
+    db.close();
+    const acks: any[] = [];
+    const stream = new DingTalkStreamClient({
+      clientId: "app", clientSecret: "s", reconnectDelayMs: 0, log: () => {},
+      fetch: (async () => json({ endpoint: "wss://x", ticket: "t" })) as typeof fetch,
+      createWebSocket: () => ({ onmessage: null, onclose: null, onerror: null, send: (d) => acks.push(JSON.parse(d)), close: () => {} }),
+      onBotMessage: (p, h) => inbox.accept("dingtalk.bot", p, h.messageId),
+      onCardCallback: () => ({}),
+    });
+    await stream.start();
+    await stream.handleFrame(JSON.stringify({ type: "CALLBACK", headers: { messageId: "f", topic: "/v1.0/im/bot/messages/get" }, data: '{"msgId":"m"}' }));
+    expect(acks[0].code).toBe(500);
   });
 });

@@ -73,6 +73,19 @@ export class GatewayDb {
         decided_by TEXT, decision_note TEXT, created_at INTEGER NOT NULL, decided_at INTEGER, expires_at INTEGER, card TEXT
       );
       CREATE INDEX IF NOT EXISTS approvals_status ON approvals(status, created_at);
+      CREATE TABLE IF NOT EXISTS inbox (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        kind TEXT NOT NULL,                    -- dingtalk.bot | dingtalk.card
+        dedupe_key TEXT NOT NULL UNIQUE,       -- business id (msgId / callbackId), not the transport frame id
+        payload TEXT NOT NULL,
+        frame_id TEXT,
+        status TEXT NOT NULL CHECK (status IN ('PENDING','DONE')),
+        attempts INTEGER NOT NULL DEFAULT 0,
+        next_at INTEGER NOT NULL,
+        last_status INTEGER, last_error TEXT,
+        created_at INTEGER NOT NULL, done_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS inbox_due ON inbox(status, next_at);
       CREATE TABLE IF NOT EXISTS im_outbox (
         id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, kind TEXT NOT NULL, to_user TEXT,
         payload TEXT NOT NULL, created_at INTEGER NOT NULL
@@ -192,6 +205,32 @@ export class GatewayDb {
     );
   }
 
+  // ---- durable inbox for DingTalk Stream frames (ACK after this insert, deliver asynchronously) ----
+
+  /** Stores a frame once per business key. Returns false when it was already stored (a redelivery). */
+  enqueueInbox(i: { kind: string; dedupeKey: string; payload: unknown; frameId: string | null; now: number }): boolean {
+    return (
+      this.db
+        .prepare("INSERT OR IGNORE INTO inbox(kind,dedupe_key,payload,frame_id,status,next_at,created_at) VALUES (?,?,?,?,'PENDING',?,?)")
+        .run(i.kind, i.dedupeKey, JSON.stringify(i.payload), i.frameId, i.now, i.now).changes === 1
+    );
+  }
+  dueInbox(now: number, limit = 20): InboxItem[] {
+    return (this.db.prepare("SELECT * FROM inbox WHERE status='PENDING' AND next_at<=? ORDER BY id LIMIT ?").all(now, limit) as any[]).map(toInbox);
+  }
+  finishInbox(id: number, status: number, now: number) {
+    this.db.prepare("UPDATE inbox SET status='DONE', attempts=attempts+1, last_status=?, last_error=NULL, done_at=? WHERE id=?").run(status, now, id);
+  }
+  retryInbox(id: number, d: { status: number | null; error: string; nextAt: number }) {
+    this.db.prepare("UPDATE inbox SET attempts=attempts+1, last_status=?, last_error=?, next_at=? WHERE id=?").run(d.status, d.error, d.nextAt, id);
+  }
+  listInbox(status?: string, limit = 200): InboxItem[] {
+    const rows = status
+      ? this.db.prepare("SELECT * FROM inbox WHERE status=? ORDER BY id DESC LIMIT ?").all(status, limit)
+      : this.db.prepare("SELECT * FROM inbox ORDER BY id DESC LIMIT ?").all(limit);
+    return (rows as any[]).map(toInbox);
+  }
+
   // ---- IM outbox (mock outbound DingTalk/WeCom traffic) ----
 
   pushIm(m: { channel: string; kind: string; toUser: string | null; payload: unknown; createdAt: number }): number {
@@ -211,6 +250,27 @@ export class GatewayDb {
       createdAt: r.created_at,
     }));
   }
+}
+
+export interface InboxItem {
+  id: number;
+  kind: string;
+  dedupeKey: string;
+  payload: any;
+  frameId: string | null;
+  status: "PENDING" | "DONE";
+  attempts: number;
+  nextAt: number;
+  lastStatus: number | null;
+  lastError: string | null;
+  createdAt: number;
+}
+
+function toInbox(r: any): InboxItem {
+  return {
+    id: r.id, kind: r.kind, dedupeKey: r.dedupe_key, payload: JSON.parse(r.payload), frameId: r.frame_id, status: r.status,
+    attempts: r.attempts, nextAt: r.next_at, lastStatus: r.last_status, lastError: r.last_error, createdAt: r.created_at,
+  };
 }
 
 function toApproval(r: any): ApprovalRecord {

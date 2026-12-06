@@ -2,6 +2,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   api,
   assertAllowedGatewayOrigin,
+  clearToken,
+  getToken,
+  setToken,
   DEFAULT_ALLOWED_GATEWAY_ORIGINS,
   GATEWAY_URL,
   parseAllowedGatewayOrigins,
@@ -62,5 +65,20 @@ describe("console gateway boundary (U3)", () => {
     for (const u of fetchedUrls) {
       expect(u.startsWith(`${GATEWAY_URL}/api/`)).toBe(true);
     }
+  });
+
+  it("sends the operator's signed-in token (sessionStorage), not a bundled one (R2-B5)", async () => {
+    const store = new Map<string, string>();
+    vi.stubGlobal("sessionStorage", { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => store.set(k, v), removeItem: (k: string) => store.delete(k) });
+    const auths: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (_u: unknown, init?: RequestInit) => {
+      auths.push(new Headers(init?.headers).get("authorization") ?? "");
+      return new Response(JSON.stringify({ ok: true, operator: "alice" }), { status: 200 });
+    }));
+    setToken("  alice-token-0123456789abcdef  ");
+    expect(await api.session()).toEqual({ ok: true, operator: "alice" });
+    expect(auths).toEqual(["Bearer alice-token-0123456789abcdef"]);
+    clearToken();
+    expect(getToken()).not.toBe("alice-token-0123456789abcdef");
   });
 });

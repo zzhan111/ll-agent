@@ -66,7 +66,7 @@ function IntroEmpty() {
   );
 }
 
-export function App() {
+export function App({ operator, onSignOut }: { operator?: string; onSignOut?: () => void } = {}) {
   const { task: selected, tab, setTask, setTab } = useUrlState();
 
   const overview = usePoll("overview", api.overview);
@@ -154,6 +154,16 @@ export function App() {
             {clock.offsetMs ? <span className="ml-1 text-violet-600 dark:text-violet-400">({fmtOffset(clock.offsetMs)})</span> : null}
           </span>
           {pendingTotal > 0 && <Badge tone="amber">待审批 {pendingTotal}</Badge>}
+          {operator && (
+            <span className="flex items-center gap-1.5" title="当前控制台操作员（记入审计）">
+              👤 {operator}
+              {onSignOut && (
+                <button type="button" onClick={onSignOut} className="text-zinc-400 underline-offset-2 hover:text-zinc-700 hover:underline dark:hover:text-zinc-200">
+                  退出
+                </button>
+              )}
+            </span>
+          )}
         </div>
       </header>
 

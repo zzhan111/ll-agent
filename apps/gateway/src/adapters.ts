@@ -92,7 +92,7 @@ export function normalizeDingTalkMessage(body: any): Normalised<InboundText> {
  */
 export function normalizeDingTalkCardAction(body: any): Normalised<CardAction> {
   if (!body || typeof body !== "object") return { ok: false, error: "body must be a JSON object" };
-  const outboxId = str(body.outTrackId);
+  const outboxId = str(body.outTrackId) ?? str(body.out_track_id);
   if (!outboxId) return { ok: false, error: "outTrackId required" };
   let content: any = body.content;
   if (typeof content === "string") {
@@ -102,10 +102,15 @@ export function normalizeDingTalkCardAction(body: any): Normalised<CardAction> {
       return { ok: false, error: "content is not valid JSON" };
     }
   }
-  const params = content?.cardPrivateData?.params ?? {};
-  const action = params.action;
-  if (action !== "approve" && action !== "reject") return { ok: false, error: `bad action: ${String(action)}` };
-  const actor = str(body.userId) ?? str(body.senderStaffId) ?? "unknown";
+  // Tolerate the shapes DingTalk uses across card versions: params under cardPrivateData / private / top level,
+  // the action either as params.action or as the clicked button id in actionIds.
+  const priv = content?.cardPrivateData ?? content?.privateData ?? content ?? {};
+  const params = priv?.params ?? content?.params ?? content?.value ?? {};
+  const fromIds = Array.isArray(priv?.actionIds) ? priv.actionIds.map(String).find((x: string) => /approve|reject/.test(x)) : undefined;
+  const rawAction = params.action ?? fromIds;
+  const action = typeof rawAction === "string" ? (/reject/.test(rawAction) ? "reject" : /approve/.test(rawAction) ? "approve" : rawAction) : rawAction;
+  if (action !== "approve" && action !== "reject") return { ok: false, error: `bad action: ${String(rawAction)}` };
+  const actor = str(body.userId) ?? str(body.staffId) ?? str(body.senderStaffId) ?? str(body.operatorUserId) ?? "unknown";
   const out: CardAction = { channel: "dingtalk", nativeId: str(body.callbackId), outboxId, action, actor };
   if (str(params.note)) out.note = String(params.note);
   if (typeof params.resume === "boolean") out.resume = params.resume;

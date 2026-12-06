@@ -29,8 +29,14 @@ export interface GatewayConfig {
   fetch?: typeof fetch;
   /** service <-> service bearer (hosts, timer-service) */
   internalToken: string;
-  /** console -> gateway bearer for /api/* */
-  consoleToken: string;
+  /** Shared console bearer for /api/* (dev/fixture; actor "console"). Omit to accept only per-operator tokens. */
+  consoleToken?: string;
+  /** Per-operator console tokens: token -> operator name. The name becomes the actor of console actions. */
+  consoleUsers?: Record<string, string>;
+  /** Origins allowed to call /api/* from a browser. Default "*" (dev). */
+  consoleOrigins?: string[];
+  /** Demo/simulation endpoints (/api/demo/*, /api/clock/*, vendor-reply). Default true; off in live. */
+  consoleDemo?: boolean;
   /** HMAC key for approval proofs. Shared with the tool proxies only, never with the hosts. */
   approvalSecret: string;
   timerUrl: string;
@@ -50,6 +56,11 @@ export interface GatewayConfig {
   signatureMaxSkewMs?: number;
   /** Optional DingTalk enterprise corpId anchor (rejects mismatched corpId). */
   dingtalkCorpId?: string;
+  /**
+   * Card callbacks: "strict" requires corpId in the payload; "when-present" (default) rejects only a different
+   * one. Stream callbacks only arrive on our app-authenticated connection, and not every card payload carries it.
+   */
+  dingtalkCardCorpCheck?: "strict" | "when-present";
   /** Per-domain approver staffId allowlists for IM card callbacks. */
   approvers?: { tech?: string[]; finance?: string[] };
   /** DingTalk conversationIds routed to tech domain (otherwise `/tech`, `[tech]`, `#sre` prefix routes to tech). */
@@ -358,7 +369,8 @@ export function createGatewayRuntime(cfg: GatewayConfig) {
   async function cardCallback(channel: Channel, body: any, headerRequestId: string | undefined, fallbackRequestId?: string | null): Promise<Result> {
     if (channel === "dingtalk" && cfg.dingtalkCorpId) {
       const corp = body?.corpId ?? body?.senderCorpId;
-      if (corp !== cfg.dingtalkCorpId) {
+      const strictCorp = cfg.dingtalkCardCorpCheck === "strict";
+      if ((strictCorp || corp != null) && corp !== cfg.dingtalkCorpId) {
         return { status: 403, body: { ok: false, error: "CORP_ID_MISMATCH", message: "corpId does not match configured enterprise" } };
       }
     }
@@ -457,6 +469,31 @@ export function createGatewayRuntime(cfg: GatewayConfig) {
     };
   }
 
+  /** One live delivery per outbox at a time: a concurrent push waits for it instead of delivering twice. */
+  const delivering = new Map<string, Promise<{ ok: true; ref: string } | { ok: false; error: string }>>();
+  function deliverOnce(outboxId: string, card: unknown, target: string | undefined, fallbackRef: string) {
+    let p = delivering.get(outboxId);
+    if (!p) {
+      p = (async () => {
+        try {
+          if (!target) throw new Error("no approval conversation configured for this domain");
+          const delivered = await cfg.cardTransport!.deliverCard(card, target);
+          const ref = delivered?.cardRef || fallbackRef;
+          db.setCardDelivery(outboxId, { ref, error: null });
+          return { ok: true as const, ref };
+        } catch (e) {
+          log(`[gateway] dingtalk card delivery failed for ${outboxId}: ${errMsg(e)}`);
+          db.setCardDelivery(outboxId, { error: `deliver: ${errMsg(e)}` });
+          return { ok: false as const, error: errMsg(e) };
+        } finally {
+          delivering.delete(outboxId);
+        }
+      })();
+      delivering.set(outboxId, p);
+    }
+    return p;
+  }
+
   app.post("/internal/approvals", async (c) => {
     const b = await readJson(c);
     if (b === undefined) return send(c, badJson);
@@ -490,17 +527,9 @@ export function createGatewayRuntime(cfg: GatewayConfig) {
     let cardRef = row.cardRef ?? `card-${ob.id}`;
     // Live delivery: until the card has reached DingTalk, every push (the kernel retries on non-2xx) tries again.
     if (cfg.cardTransport && !row.cardRef && row.status === "PENDING") {
-      const target = cfg.approvalTargets?.[b.domain as Domain];
-      try {
-        if (!target) throw new Error(`no approval conversation configured for ${b.domain}`);
-        const delivered = await cfg.cardTransport.deliverCard(row.card, target);
-        cardRef = delivered?.cardRef || cardRef;
-        db.setCardDelivery(ob.id, { ref: cardRef, error: null });
-      } catch (e) {
-        log(`[gateway] dingtalk card delivery failed for ${ob.id}: ${errMsg(e)}`);
-        db.setCardDelivery(ob.id, { error: `deliver: ${errMsg(e)}` });
-        return c.json({ ok: false, error: "CARD_DELIVERY_FAILED", message: errMsg(e) }, 502);
-      }
+      const d = await deliverOnce(ob.id, row.card, cfg.approvalTargets?.[b.domain as Domain], cardRef);
+      if (!d.ok) return c.json({ ok: false, error: "CARD_DELIVERY_FAILED", message: d.error }, 502);
+      cardRef = d.ref;
     }
     return c.json({ ok: true, cardRef, duplicate: !inserted });
   });
@@ -518,12 +547,29 @@ export function createGatewayRuntime(cfg: GatewayConfig) {
 
   app.use(
     "/api/*",
-    cors({ origin: "*", allowHeaders: ["Authorization", "Content-Type", "X-Request-Id"], allowMethods: ["GET", "POST", "OPTIONS"], maxAge: 600 }),
+    cors({
+      origin: cfg.consoleOrigins?.length ? cfg.consoleOrigins : "*",
+      allowHeaders: ["Authorization", "Content-Type", "X-Request-Id"],
+      allowMethods: ["GET", "POST", "OPTIONS"],
+      maxAge: 600,
+    }),
   );
+  /** Who is calling the console API: a named operator, "console" for the shared dev token, or null. */
+  const operatorOf = (c: Context): string | null => {
+    const tok = bearer(c);
+    if (!tok) return null;
+    const named = cfg.consoleUsers && Object.prototype.hasOwnProperty.call(cfg.consoleUsers, tok) ? cfg.consoleUsers[tok] : undefined;
+    if (named) return named;
+    return cfg.consoleToken && tok === cfg.consoleToken ? "console" : null;
+  };
+  const DEMO_ROUTE = /^\/api\/(demo\/|clock\/|tasks\/[^/]+\/[^/]+\/vendor-reply$)/;
   app.use("/api/*", async (c, next) => {
-    if (bearer(c) !== cfg.consoleToken) return c.json({ ok: false, error: "UNAUTHORIZED" }, 401);
+    if (!operatorOf(c)) return c.json({ ok: false, error: "UNAUTHORIZED" }, 401);
+    if (cfg.consoleDemo === false && c.req.method !== "OPTIONS" && DEMO_ROUTE.test(c.req.path))
+      return c.json({ ok: false, error: "DEMO_DISABLED", message: "demo/simulation endpoints are disabled in this deployment" }, 403);
     return next();
   });
+  app.get("/api/session", (c) => c.json({ ok: true, operator: operatorOf(c) }));
 
   /** Proxy a GET/POST to a sibling service; network failure -> 502. */
   async function proxy(url: string, init: RequestInit): Promise<Result> {
@@ -610,7 +656,7 @@ export function createGatewayRuntime(cfg: GatewayConfig) {
         outboxId: c.req.param("outboxId"),
         action: b.action,
         // The console authenticates with one shared token, so it cannot vouch for a person: never trust a body actor.
-        actor: "console",
+        actor: operatorOf(c) === "console" ? "console" : `console:${operatorOf(c)}`,
         ...(typeof b.note === "string" ? { note: b.note } : {}),
         ...(typeof b.resume === "boolean" ? { resume: b.resume } : {}),
       }),
@@ -618,28 +664,27 @@ export function createGatewayRuntime(cfg: GatewayConfig) {
   });
 
   /** Console-originated event to an existing task (no `create`). */
-  function consoleEvent(route: string, type: string, build: (b: any, d: Domain) => Result | { payload: unknown }) {
+  function consoleEvent(route: string, type: string, build: (b: any, d: Domain, operator: string) => Result | { payload: unknown }) {
     app.post(`/api/tasks/:domain/:taskId/${route}`, async (c) => {
       const d = c.req.param("domain");
       if (!isDomain(d)) return c.json({ ok: false, error: "UNKNOWN_DOMAIN" }, 404);
       const b = await readJson(c);
       if (b === undefined) return send(c, badJson);
-      const built = build(b, d);
+      const built = build(b, d, operatorOf(c)!);
       if ("status" in built) return send(c, built);
       const requestId = pickRequestId(hdrId(c), b.requestId) ?? randomUUID();
       return send(c, await deliver(`api/${route}`, { requestId, domain: d, taskId: c.req.param("taskId"), source: "console", type, payload: built.payload }));
     });
   }
   const bad = (message: string): Result => ({ status: 400, body: { ok: false, error: "BAD_REQUEST", message } });
-  const actorOf = (b: any) => (typeof b.actor === "string" && b.actor ? b.actor : "console");
-
-  consoleEvent("memory", "memory.set", (b) => {
+  // The actor is the authenticated operator, never a name from the request body.
+  consoleEvent("memory", "memory.set", (b, _d, operator) => {
     if (typeof b.key !== "string" || !b.key) return bad("key required");
     if (b.value === undefined) return bad("value required");
     if (b.ns !== undefined && b.ns !== "memory" && b.ns !== "business") return bad('ns must be "memory" or "business"');
-    return { payload: { key: b.key, value: b.value, actor: actorOf(b), ...(b.ns ? { ns: b.ns } : {}) } };
+    return { payload: { key: b.key, value: b.value, actor: operator, ...(b.ns ? { ns: b.ns } : {}) } };
   });
-  consoleEvent("resume", "console.resume", (b) => ({ payload: { actor: actorOf(b), ...(typeof b.note === "string" && b.note ? { note: b.note } : {}) } }));
+  consoleEvent("resume", "console.resume", (b, _d, operator) => ({ payload: { actor: operator, ...(typeof b.note === "string" && b.note ? { note: b.note } : {}) } }));
   consoleEvent("vendor-reply", "vendor.reply", (b, d) => {
     if (d !== "finance") return bad("vendor-reply is finance only");
     if (typeof b.text !== "string" || !b.text.trim()) return bad("text required");
@@ -647,6 +692,7 @@ export function createGatewayRuntime(cfg: GatewayConfig) {
   });
 
   app.get("/api/im-messages", (c) => c.json(db.listIm()));
+  app.get("/api/inbox", (c) => c.json(db.listInbox(c.req.query("status")?.toUpperCase() || undefined)));
 
   app.get("/api/timers", (c) => {
     const taskId = c.req.query("taskId");

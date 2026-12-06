@@ -10,6 +10,8 @@ export interface LiveCardTransportOptions {
   apiBase?: string;
   /** The card template id registered on the DingTalk open platform (required for live delivery). */
   cardTemplateId?: string;
+  /** Robot code that delivers the card into the group. Default: the app's clientId (AppKey). */
+  robotCode?: string;
   fetch?: typeof fetch;
   clock?: () => number;
   timeoutMs?: number;
@@ -55,7 +57,7 @@ export function createLiveDingTalkCardTransport(opts: LiveCardTransportOptions):
         cardData: card.cardData,
         openSpaceId: `dtv1.card//IM_GROUP.${target}`,
         imGroupOpenSpaceModel: card.imGroupOpenSpaceModel ?? { supportForward: false },
-        imGroupOpenDeliverModel: { robotCode: opts.clientId },
+        imGroupOpenDeliverModel: { robotCode: opts.robotCode || opts.clientId },
       };
       const r = await doFetch(`${apiBase}/v1.0/card/instances/createAndDeliver`, {
         method: "POST",
@@ -93,15 +95,21 @@ export function createLiveDingTalkCardTransport(opts: LiveCardTransportOptions):
           cardData: card.cardData,
         }),
       });
-      if (!r.ok) {
-        const text = await r.text().catch(() => "");
-        throw new Error(`dingtalk updateCard failed (${r.status}): ${text.slice(0, 200)}`);
+      const text = await r.text().catch(() => "");
+      if (!r.ok) throw new Error(`dingtalk updateCard failed (${r.status}): ${text.slice(0, 200)}`);
+      let res: any = {};
+      try {
+        res = text ? JSON.parse(text) : {};
+      } catch {
+        /* keep {} */
       }
+      if (res.success === false) throw new Error(`dingtalk updateCard rejected: ${text.slice(0, 200)}`);
     },
   };
 }
 
 export interface StreamSocket {
+  onopen?: ((ev?: unknown) => void) | null;
   onmessage: ((ev: { data: unknown }) => void) | null;
   onclose: ((ev?: unknown) => void) | null;
   onerror: ((ev?: unknown) => void) | null;
@@ -202,7 +210,10 @@ export class DingTalkStreamClient {
     const sep = endpoint.includes("?") ? "&" : "?";
     const ws = this.createWs(`${endpoint}${sep}ticket=${encodeURIComponent(ticket)}`);
     this.ws = ws;
-    this.failures = 0;
+    // Backoff resets only once the socket is really open; a handshake refused right away keeps growing it.
+    ws.onopen = () => {
+      this.failures = 0;
+    };
     ws.onmessage = (ev) => {
       void this.handleFrame(ev.data).catch((e) => this.log(`[dingtalk-stream] frame error: ${(e as Error).message}`));
     };

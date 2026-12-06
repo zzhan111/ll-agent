@@ -28,12 +28,27 @@ describe("approver RBAC fails closed (B4)", () => {
   });
 
   it("card callbacks check the corpId anchor", async () => {
-    const { pushApproval, post, hostEvents } = setup({ dingtalkCorpId: "corp-acme" });
+    const { pushApproval, post, hostEvents } = setup({ dingtalkCorpId: "corp-acme", dingtalkCardCorpCheck: "strict" });
     await pushApproval();
     expect((await post("/im/dingtalk/card-callback", dingCard("ob-1", "manager-1", { corpId: "corp-evil" }))).status).toBe(403);
     expect((await post("/im/dingtalk/card-callback", dingCard("ob-1", "manager-1"))).status).toBe(403);
     expect(hostEvents()).toHaveLength(0);
     expect((await post("/im/dingtalk/card-callback", dingCard("ob-1", "manager-1", { corpId: "corp-acme" }))).status).toBe(200);
+  });
+
+  it("default card corpId check rejects a different corpId but tolerates a payload without one", async () => {
+    const { pushApproval, post } = setup({ dingtalkCorpId: "corp-acme" });
+    await pushApproval();
+    expect((await post("/im/dingtalk/card-callback", dingCard("ob-1", "manager-1", { corpId: "corp-evil" }))).status).toBe(403);
+    expect((await post("/im/dingtalk/card-callback", dingCard("ob-1", "manager-1"))).status).toBe(200);
+  });
+
+  it("card payload variants: actionIds button ids, params at top level, staffId", async () => {
+    const { normalizeDingTalkCardAction } = await import("../src/index.js");
+    const a = normalizeDingTalkCardAction({ outTrackId: "o", staffId: "u1", content: JSON.stringify({ cardPrivateData: { actionIds: ["btn_reject"], params: {} } }) });
+    expect(a).toMatchObject({ ok: true, value: { action: "reject", actor: "u1" } });
+    const b = normalizeDingTalkCardAction({ outTrackId: "o", userId: "u2", content: { params: { action: "approve", note: "ok" } } });
+    expect(b).toMatchObject({ ok: true, value: { action: "approve", actor: "u2", note: "ok" } });
   });
 
   it("the console cannot pick an actor, and can be barred from approving", async () => {
@@ -78,6 +93,22 @@ describe("live approval card delivery (B5, M6)", () => {
     // already delivered: no third delivery
     await pushApproval();
     expect(targets).toHaveLength(1);
+  });
+
+  it("concurrent pushes of one approval deliver the card once (R2-S2)", async () => {
+    let n = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const { pushApproval } = setup({
+      approvalTargets: { finance: "g" },
+      cardTransport: { deliverCard: async () => (n++, await gate, { cardRef: "r1" }), updateCard: async () => {} },
+    });
+    const a = pushApproval();
+    const b = pushApproval();
+    await new Promise((r) => setTimeout(r, 10));
+    release();
+    expect((await Promise.all([a, b])).map((r) => r.status)).toEqual([200, 200]);
+    expect(n).toBe(1);
   });
 
   it("no approval group configured for the domain is a delivery failure, not a silent success", async () => {
@@ -225,6 +256,29 @@ describe("Stream client resilience (M2)", () => {
     c.stop();
   });
 
+  it("backoff keeps growing while sockets close before opening (R2-M2)", async () => {
+    const delays: number[] = [];
+    const sockets: StreamSocket[] = [];
+    const c = new DingTalkStreamClient({
+      clientId: "app", clientSecret: "s", reconnectDelayMs: 4, random: () => 0,
+      log: (m) => { const d = /in (\d+)ms/.exec(m); if (d) delays.push(Number(d[1])); },
+      fetch: (async () => json({ endpoint: "wss://x", ticket: "t" })) as typeof fetch,
+      createWebSocket: () => {
+        const ws: StreamSocket = { onmessage: null, onclose: null, onerror: null, send: () => {}, close: () => {} };
+        sockets.push(ws);
+        queueMicrotask(() => ws.onclose?.()); // refused handshake: never opens
+        return ws;
+      },
+      onBotMessage: () => ({}), onCardCallback: () => ({}),
+    });
+    await c.start();
+    await until(() => delays.length >= 4);
+    c.stop();
+    expect(delays.slice(0, 4)).toEqual([2, 4, 8, 16]);
+    // an opened socket resets it
+    sockets.at(-1)!.onopen?.();
+  });
+
   it("stop() during a pending reconnect stops it", async () => {
     const { c, sockets } = client({ openFails: 100 });
     await c.start().catch(() => {});
@@ -263,15 +317,18 @@ describe("gateway startup config (B7)", () => {
     TECH_APPROVERS: "a",
     FINANCE_APPROVERS: "b",
     INTERNAL_TOKEN: "i".repeat(32),
-    CONSOLE_TOKEN: "c".repeat(32),
+    CONSOLE_USERS: `alice:${"a".repeat(32)},bob:${"b".repeat(32)}`,
+    CONSOLE_ORIGINS: "http://console.intranet:5173",
     APPROVAL_SECRET: "s".repeat(32),
     ADMIN_TOKEN: "d".repeat(32),
   };
-  it("a complete live config passes and keeps console approvals off unless opted in", () => {
-    expect(resolveGatewayEnv(good)).toMatchObject({ dingtalkLive: true, consoleCanApprove: false });
+  it("a complete live config passes, has no shared console token, and keeps approvals/demo off unless opted in", () => {
+    expect(resolveGatewayEnv(good)).toMatchObject({ dingtalkLive: true, consoleCanApprove: false, consoleDemo: false, consoleToken: undefined });
+    expect(resolveGatewayEnv(good).consoleUsers).toEqual({ ["a".repeat(32)]: "alice", ["b".repeat(32)]: "bob" });
+    expect(() => resolveGatewayEnv({ ...good, CONSOLE_USERS: "alice:short" })).toThrow(/24/);
     expect(resolveGatewayEnv({ ...good, CONSOLE_APPROVALS: "enabled" }).consoleCanApprove).toBe(true);
   });
-  it.each(["DINGTALK_CLIENT_SECRET", "DINGTALK_CORP_ID", "TECH_APPROVERS", "FINANCE_APPROVERS", "DINGTALK_CARD_TEMPLATE_ID", "DINGTALK_TECH_APPROVAL_CONVERSATION"])(
+  it.each(["CONSOLE_USERS", "CONSOLE_ORIGINS", "DINGTALK_CLIENT_SECRET", "DINGTALK_CORP_ID", "TECH_APPROVERS", "FINANCE_APPROVERS", "DINGTALK_CARD_TEMPLATE_ID", "DINGTALK_TECH_APPROVAL_CONVERSATION"])(
     "live without %s refuses to start (no silent fixture fallback)",
     (k) => {
       expect(() => resolveGatewayEnv({ ...good, [k]: "" })).toThrow(new RegExp(k));
@@ -280,5 +337,38 @@ describe("gateway startup config (B7)", () => {
   it("live with placeholder shared secrets or an unknown mode refuses to start", () => {
     expect(() => resolveGatewayEnv({ ...good, APPROVAL_SECRET: "dev-approval-secret" })).toThrow(/APPROVAL_SECRET/);
     expect(() => resolveGatewayEnv({ ...good, DINGTALK_MODE: "LIVE" })).toThrow(/DINGTALK_MODE/);
+  });
+});
+
+describe("console API without a bundled shared token (R2-B5)", () => {
+  const alice = "a".repeat(32);
+  it("named operators are the actor; the body cannot override it; unknown tokens are 401", async () => {
+    const { api, app, hostEvents, hosts, pushApproval } = setup({ consoleToken: undefined, consoleUsers: { [alice]: "alice" } });
+    expect((await api("/api/overview")).status).toBe(401); // shared token no longer accepted
+    const as = (path: string, body?: unknown) =>
+      app.request(path, {
+        method: body ? "POST" : "GET",
+        headers: { authorization: `Bearer ${alice}`, "content-type": "application/json" },
+        ...(body ? { body: JSON.stringify(body) } : {}),
+      });
+    expect(await (await as("/api/session")).json()).toEqual({ ok: true, operator: "alice" });
+    hosts.finance.tasks.set("ap-1", { template: "ap-reconciler", events: [] });
+    await as("/api/tasks/finance/ap-1/memory", { key: "k", value: "v", actor: "cfo" });
+    expect(hostEvents("finance").at(-1)!.body.payload.actor).toBe("alice");
+    await pushApproval();
+    await as("/api/approvals/ob-1/decision", { action: "approve", actor: "cfo" });
+    expect(hostEvents("finance").at(-1)!.body.payload.actor).toBe("console:alice");
+  });
+
+  it("live: demo, clock and vendor-reply endpoints are refused, and CORS only answers configured origins", async () => {
+    const { app } = setup({ consoleToken: undefined, consoleUsers: { [alice]: "alice" }, consoleDemo: false, consoleOrigins: ["http://console.intranet:5173"] });
+    const post = (path: string) => app.request(path, { method: "POST", headers: { authorization: `Bearer ${alice}`, "content-type": "application/json" }, body: "{}" });
+    for (const p of ["/api/demo/finance", "/api/demo/sentry", "/api/clock/advance", "/api/tasks/finance/ap-1/vendor-reply"]) {
+      const r = await post(p);
+      expect([p, r.status]).toEqual([p, 403]);
+    }
+    const pre = (origin: string) => app.request("/api/overview", { method: "OPTIONS", headers: { origin, "access-control-request-method": "GET" } });
+    expect((await pre("http://console.intranet:5173")).headers.get("access-control-allow-origin")).toBe("http://console.intranet:5173");
+    expect((await pre("https://evil.example")).headers.get("access-control-allow-origin")).toBeNull();
   });
 });
