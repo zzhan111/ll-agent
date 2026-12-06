@@ -1,5 +1,5 @@
 import {
-  createGatewayApp,
+  createGatewayRuntime,
   GatewayDb,
   signDingTalkPayload,
   signSentryPayload,
@@ -105,7 +105,7 @@ export function setup(over: Partial<GatewayConfig> = {}) {
     throw new TypeError(`unexpected fetch ${input}`);
   }) as typeof fetch;
 
-  const app = createGatewayApp({
+  const runtime = createGatewayRuntime({
     db,
     hosts: { tech: { url: URLS.tech }, finance: { url: URLS.finance + "/" } },
     fetch: fakeFetch,
@@ -124,6 +124,7 @@ export function setup(over: Partial<GatewayConfig> = {}) {
     clock: () => (t += 1),
     ...over,
   });
+  const app = runtime.app;
 
   const signHeaders = (path: string, raw: string): Record<string, string> => {
     if (path.startsWith("/webhooks/sentry")) return signSentryPayload(TOKENS.sentryWebhook, raw, Math.floor(t / 1000));
@@ -164,5 +165,5 @@ export function setup(over: Partial<GatewayConfig> = {}) {
     });
   };
 
-  return { app, db, hosts, calls, timer, clock, post, internal, api, hostEvents, pushApproval, sandbox };
+  return { app, runtime, db, hosts, calls, timer, clock, post, internal, api, hostEvents, pushApproval, sandbox };
 }

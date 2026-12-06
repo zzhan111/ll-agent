@@ -348,3 +348,84 @@ describe("DingTalk Stream outbound client & card transport", () => {
     expect(acks[0].code).toBe(500);
   });
 });
+
+describe("inbox lanes, keys and dead letters (R3-B2)", () => {
+  const deferred = () => {
+    let resolve!: (v: { status: number; body: any }) => void;
+    const promise = new Promise<{ status: number; body: any }>((r) => (resolve = r));
+    return { promise, resolve };
+  };
+
+  it("a slow agent run in one group holds up neither card callbacks nor other groups; one group stays in order", async () => {
+    const db = new GatewayDb(":memory:");
+    const slow = deferred();
+    const seen: string[] = [];
+    const inbox = createInboxWorker({
+      db, log: () => {},
+      handle: async (kind, p) => {
+        seen.push(kind === "dingtalk.bot" ? p.msgId : `card:${p.outTrackId}`);
+        return p.msgId === "tech-1" ? slow.promise : { status: 200, body: {} };
+      },
+    });
+    inbox.accept("dingtalk.bot", { msgId: "tech-1", conversationId: "cid-tech" }, null);
+    inbox.accept("dingtalk.bot", { msgId: "tech-2", conversationId: "cid-tech" }, null);
+    inbox.accept("dingtalk.card", { outTrackId: "ob-1", userId: "u1", callbackId: "cb-1" }, null);
+    inbox.accept("dingtalk.bot", { msgId: "fin-1", conversationId: "cid-fin" }, null);
+    const drained = inbox.drain();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(seen).toEqual(["tech-1", "card:ob-1", "fin-1"]); // tech-2 waits behind tech-1 in its own lane only
+    expect(db.listInbox("DONE").map((i) => i.dedupeKey).sort()).toEqual(["dingtalk.bot:fin-1", "dingtalk.card:cb-1"]);
+    slow.resolve({ status: 200, body: {} });
+    await drained;
+    expect(seen).toEqual(["tech-1", "card:ob-1", "fin-1", "tech-2"]);
+    expect(db.listInbox("PENDING")).toHaveLength(0);
+  });
+
+  it("a host that never answers times out into a retryable 502 instead of hanging the lane", async () => {
+    const hang = ((_u: any, init: RequestInit = {}) =>
+      new Promise((_, reject) => init.signal?.addEventListener("abort", () => reject(init.signal!.reason)))) as typeof fetch;
+    const { runtime } = setupRuntime({ fetch: hang, hostEventTimeoutMs: 50 });
+    const started = Date.now();
+    const r = await runtime.handleDingTalkStreamMessage({ msgId: "m-hang", conversationId: "cid", msgtype: "text", text: { content: "对账 PO-1" } }, "f");
+    expect(r.status).toBeGreaterThanOrEqual(500);
+    expect(Date.now() - started).toBeLessThan(2_000);
+  });
+
+  it("card keys without callbackId accept staffId, out_track_id and object content", async () => {
+    const db = new GatewayDb(":memory:");
+    const inbox = createInboxWorker({ db, handle: async () => ({ status: 200, body: {} }) });
+    const approve = { cardPrivateData: { params: { action: "approve" } } };
+    const a = inbox.accept("dingtalk.card", { out_track_id: "ob-1", staffId: "s1", content: approve }, "frame-1");
+    const redelivered = inbox.accept("dingtalk.card", { out_track_id: "ob-1", staffId: "s1", content: { ...approve } }, "frame-2");
+    const reject = inbox.accept("dingtalk.card", { out_track_id: "ob-1", staffId: "s1", content: { cardPrivateData: { params: { action: "reject" } } } }, "frame-3");
+    expect([a.duplicate, redelivered.duplicate, reject.duplicate]).toEqual([false, true, false]);
+    expect(db.listInbox().map((i) => i.dedupeKey).join("\n")).not.toMatch(/frame-|object Object/);
+  });
+
+  it("gives up after maxAttempts into DEAD; REQUEST_IN_PROGRESS retries use a short backoff cap", async () => {
+    const db = new GatewayDb(":memory:");
+    let t = 0;
+    let answer = { status: 502, body: { error: "HOST_ERROR" } } as { status: number; body: any };
+    const inbox = createInboxWorker({ db, clock: () => t, log: () => {}, baseDelayMs: 1_000, maxDelayMs: 600_000, inProgressMaxDelayMs: 5_000, maxAttempts: 4, handle: async () => answer });
+    inbox.accept("dingtalk.bot", { msgId: "m", conversationId: "c" }, null);
+    for (let i = 0; i < 3; i++) {
+      await inbox.drain();
+      t = db.listInbox()[0]!.nextAt;
+    }
+    answer = { status: 409, body: { error: "REQUEST_IN_PROGRESS" } };
+    expect(db.listInbox()[0]).toMatchObject({ status: "PENDING", attempts: 3 });
+    await inbox.drain();
+    expect(db.listInbox()[0]).toMatchObject({ status: "DEAD", attempts: 4, lastStatus: 409 });
+
+    const busy = createInboxWorker({ db, clock: () => t, log: () => {}, baseDelayMs: 1_000, maxDelayMs: 600_000, inProgressMaxDelayMs: 5_000, handle: async () => answer });
+    busy.accept("dingtalk.bot", { msgId: "m2", conversationId: "c" }, null);
+    const delays: number[] = [];
+    for (let i = 0; i < 5; i++) {
+      await busy.drain();
+      const next = db.listInbox("PENDING")[0]!.nextAt;
+      delays.push(next - t);
+      t = next;
+    }
+    expect(delays).toEqual([1_000, 2_000, 4_000, 5_000, 5_000]);
+  });
+});

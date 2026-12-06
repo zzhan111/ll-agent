@@ -11,6 +11,9 @@ const conf = resolveGatewayEnv(env);
 const dingtalkLive = conf.dingtalkLive;
 
 const db = new GatewayDb(env.GATEWAY_DB ?? "./data/gateway.sqlite");
+// Single process: any in-progress idempotency claim was left by a previous run that died mid-request.
+const orphaned = db.releaseOrphanedClaims();
+if (orphaned) console.log(`[gateway] released ${orphaned} in-progress request claim(s) left by the previous process`);
 const runtime = createGatewayRuntime({
   db,
   hosts: {
@@ -42,6 +45,7 @@ const runtime = createGatewayRuntime({
   dingtalkStrictInbound: dingtalkLive,
   approvalTargets: conf.approvalTargets,
   consoleCanApprove: conf.consoleCanApprove,
+  consoleApprovers: conf.consoleApprovers,
   cardTransport: dingtalkLive
     ? createLiveDingTalkCardTransport({
         clientId: env.DINGTALK_CLIENT_ID!,
@@ -77,17 +81,27 @@ if (dingtalkLive) {
   stream.start().catch((e) => console.error(`[gateway] dingtalk stream start failed, retrying: ${(e as Error).message}`));
 }
 
+// Approval cards whose delivery failed are re-pushed at startup and every minute until they reach DingTalk.
+const redeliver = () =>
+  runtime
+    .redeliverPendingCards()
+    .then((r) => r.delivered + r.failed && console.log(`[gateway] card re-push: ${r.delivered} delivered, ${r.failed} still failing`))
+    .catch((e) => console.error(`[gateway] card re-push failed: ${(e as Error).message}`));
+void redeliver();
+const redeliverTimer = setInterval(redeliver, Number(env.CARD_REDELIVER_MS ?? 60_000));
+
 const server = serve({ fetch: runtime.app.fetch, port }, (i) =>
   console.log(`[gateway] listening on :${i.port} (dingtalk=${dingtalkLive ? "stream-live" : "fixture"})`),
 );
 
 for (const sig of ["SIGINT", "SIGTERM"] as const) {
-  process.once(sig, () => {
+  process.once(sig, async () => {
     stream?.stop();
-    void inbox.stop();
-    server.close(() => {
-      db.close();
-      process.exit(0);
-    });
+    clearInterval(redeliverTimer);
+    server.close();
+    // Let in-flight deliveries record their outcome before the DB closes (bounded by the host-event deadline).
+    await inbox.stop().catch(() => {});
+    db.close();
+    process.exit(0);
   });
 }

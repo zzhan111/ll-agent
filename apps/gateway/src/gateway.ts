@@ -16,6 +16,8 @@ import {
 } from "./adapters.js";
 import {
   DEFAULT_SIGNATURE_MAX_SKEW_MS,
+  lookupToken,
+  tokenEquals,
   verifyDingTalkSignature,
   verifySentrySignature,
   verifyWeComSignature,
@@ -46,6 +48,10 @@ export interface GatewayConfig {
   clock?: () => number;
   /** An idempotency row still in progress after this long is treated as a crashed attempt. Default 5 min. */
   inflightTimeoutMs?: number;
+  /** Deadline for calls to sibling services (default 30 s). */
+  requestTimeoutMs?: number;
+  /** Deadline for posting an event to a host, which runs an agent turn (default 11 min). */
+  hostEventTimeoutMs?: number;
   /** Approval card expiration window in ms. Default 24 hours. */
   approvalTtlMs?: number;
   /** Approval proof TTL in ms. Default 5 min. */
@@ -76,8 +82,10 @@ export interface GatewayConfig {
   cardTransport?: DingTalkCardTransport;
   /** Where live approval cards go: the approval group's openConversationId per domain. */
   approvalTargets?: Partial<Record<Domain, string>>;
-  /** Whether the console may decide approvals (always as actor "console"). Default true. */
+  /** Whether the console may decide approvals at all. Default true. */
   consoleCanApprove?: boolean;
+  /** Per-domain console operator names allowed to approve (live). Unset = no per-operator check (dev). */
+  consoleApprovers?: Partial<Record<Domain, string[]>>;
   log?: (msg: string) => void;
 }
 
@@ -133,7 +141,7 @@ export function demoDingTalkMessage(text = DEMO_FINANCE_TEXT) {
   };
 }
 
-interface Result {
+export interface Result {
   status: number;
   body: any;
 }
@@ -152,6 +160,9 @@ export function createGatewayRuntime(cfg: GatewayConfig) {
   const now = cfg.clock ?? Date.now;
   const doFetch = cfg.fetch ?? fetch;
   const staleMs = cfg.inflightTimeoutMs ?? 5 * 60_000;
+  const requestTimeoutMs = cfg.requestTimeoutMs ?? 30_000;
+  // A host event may run a whole agent turn including a sandbox job (SANDBOX_TIMEOUT_MS, 10 min by default).
+  const hostEventTimeoutMs = cfg.hostEventTimeoutMs ?? 11 * 60_000;
   const approvalTtlMs = cfg.approvalTtlMs ?? 24 * 60 * 60_000;
   const proofTtlMs = cfg.proofTtlMs;
   const maxSkewMs = cfg.signatureMaxSkewMs ?? DEFAULT_SIGNATURE_MAX_SKEW_MS;
@@ -162,8 +173,9 @@ export function createGatewayRuntime(cfg: GatewayConfig) {
 
   // ------------------------------------------------------------------ outbound HTTP
 
-  async function callJson(url: string, init: RequestInit = {}): Promise<Result> {
-    const r = await doFetch(url, init);
+  /** Every outbound call has a deadline, so a half-open host connection cannot hang an inbox lane forever. */
+  async function callJson(url: string, init: RequestInit = {}, timeoutMs = requestTimeoutMs): Promise<Result> {
+    const r = await doFetch(url, { ...init, signal: init.signal ?? AbortSignal.timeout(timeoutMs) });
     const text = await r.text();
     let body: any = null;
     if (text) {
@@ -181,7 +193,7 @@ export function createGatewayRuntime(cfg: GatewayConfig) {
       method: "POST",
       headers: internalHeaders,
       body: JSON.stringify(ev),
-    });
+    }, hostEventTimeoutMs);
 
   const hostFailure = (h: Result): Result => ({ status: 502, body: { ok: false, error: "HOST_ERROR", hostStatus: h.status, host: h.body } });
 
@@ -313,6 +325,10 @@ export function createGatewayRuntime(cfg: GatewayConfig) {
     if (!row) return { status: 404, body: { ok: false, error: "OUTBOX_NOT_FOUND", outboxId: a.outboxId } };
     if (source === "console") {
       if (cfg.consoleCanApprove === false) return { status: 403, body: { ok: false, error: "CONSOLE_APPROVAL_DISABLED" } };
+      // Named operators may approve only for domains whose console approver list names them (fail closed).
+      const allow = cfg.consoleApprovers?.[row.domain];
+      if (allow && !allow.includes(a.actor.replace(/^console:/, "")))
+        return { status: 403, body: { ok: false, error: "APPROVER_FORBIDDEN", domain: row.domain, actor: a.actor } };
     } else {
       // IM callbacks fail closed: no allowlist for the domain means nobody may approve from IM.
       const allow = cfg.approvers?.[row.domain] ?? [];
@@ -443,7 +459,7 @@ export function createGatewayRuntime(cfg: GatewayConfig) {
   // ---- internal (hosts, timer-service) ----
 
   app.use("/internal/*", async (c, next) => {
-    if (bearer(c) !== cfg.internalToken) return c.json({ ok: false, error: "UNAUTHORIZED" }, 401);
+    if (!tokenEquals(bearer(c), cfg.internalToken)) return c.json({ ok: false, error: "UNAUTHORIZED" }, 401);
     return next();
   });
 
@@ -492,6 +508,23 @@ export function createGatewayRuntime(cfg: GatewayConfig) {
       delivering.set(outboxId, p);
     }
     return p;
+  }
+
+  /**
+   * Re-push cards that never reached DingTalk (transport down, wrong template/group fixed by a restart). The task
+   * itself sleeps until a decision, so without this a failed first delivery would need a manual resume.
+   */
+  async function redeliverPendingCards(): Promise<{ delivered: number; failed: number }> {
+    let delivered = 0;
+    let failed = 0;
+    if (!cfg.cardTransport) return { delivered, failed };
+    for (const row of db.listApprovals("PENDING")) {
+      if (row.cardRef || (row.expiresAt != null && now() > row.expiresAt)) continue;
+      const d = await deliverOnce(row.outboxId, row.card, cfg.approvalTargets?.[row.domain as Domain], `card-${row.outboxId}`);
+      if (d.ok) delivered++;
+      else failed++;
+    }
+    return { delivered, failed };
   }
 
   app.post("/internal/approvals", async (c) => {
@@ -558,9 +591,9 @@ export function createGatewayRuntime(cfg: GatewayConfig) {
   const operatorOf = (c: Context): string | null => {
     const tok = bearer(c);
     if (!tok) return null;
-    const named = cfg.consoleUsers && Object.prototype.hasOwnProperty.call(cfg.consoleUsers, tok) ? cfg.consoleUsers[tok] : undefined;
+    const named = lookupToken(cfg.consoleUsers, tok);
     if (named) return named;
-    return cfg.consoleToken && tok === cfg.consoleToken ? "console" : null;
+    return tokenEquals(tok, cfg.consoleToken) ? "console" : null;
   };
   const DEMO_ROUTE = /^\/api\/(demo\/|clock\/|tasks\/[^/]+\/[^/]+\/vendor-reply$)/;
   app.use("/api/*", async (c, next) => {
@@ -655,7 +688,7 @@ export function createGatewayRuntime(cfg: GatewayConfig) {
       await decide("api/approvals/decision", "console", requestId, {
         outboxId: c.req.param("outboxId"),
         action: b.action,
-        // The console authenticates with one shared token, so it cannot vouch for a person: never trust a body actor.
+        // The actor is the signed-in operator (or "console" for the dev token), never a value from the body.
         actor: operatorOf(c) === "console" ? "console" : `console:${operatorOf(c)}`,
         ...(typeof b.note === "string" ? { note: b.note } : {}),
         ...(typeof b.resume === "boolean" ? { resume: b.resume } : {}),
@@ -737,5 +770,5 @@ export function createGatewayRuntime(cfg: GatewayConfig) {
   const handleDingTalkStreamCard = async (body: any, frameMessageId?: string | null) =>
     cardCallback("dingtalk", body, undefined, frameMessageId);
 
-  return { app, handleDingTalkStreamMessage, handleDingTalkStreamCard };
+  return { app, handleDingTalkStreamMessage, handleDingTalkStreamCard, redeliverPendingCards };
 }

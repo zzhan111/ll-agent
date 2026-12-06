@@ -95,6 +95,30 @@ describe("live approval card delivery (B5, M6)", () => {
     expect(targets).toHaveLength(1);
   });
 
+  it("a card whose delivery failed is re-pushed by the gateway itself, without a kernel retry (R3-M7)", async () => {
+    let fail = true;
+    const targets: string[] = [];
+    const { pushApproval, db, runtime } = setup({
+      approvalTargets: { finance: "cid-fin-approvals" },
+      log: () => {},
+      cardTransport: {
+        async deliverCard(card, target) {
+          if (fail) throw new Error("template not found");
+          targets.push(target);
+          return { cardRef: `live-${card.outTrackId}` };
+        },
+        async updateCard() {},
+      },
+    });
+    expect((await pushApproval()).status).toBe(502);
+    expect(await runtime.redeliverPendingCards()).toEqual({ delivered: 0, failed: 1 });
+    fail = false; // operator fixed the template and restarted
+    expect(await runtime.redeliverPendingCards()).toEqual({ delivered: 1, failed: 0 });
+    expect(db.getApproval("ob-1")).toMatchObject({ cardRef: "live-ob-1", cardError: null });
+    expect(await runtime.redeliverPendingCards()).toEqual({ delivered: 0, failed: 0 });
+    expect(targets).toEqual(["cid-fin-approvals"]);
+  });
+
   it("concurrent pushes of one approval deliver the card once (R2-S2)", async () => {
     let n = 0;
     let release!: () => void;
@@ -326,7 +350,14 @@ describe("gateway startup config (B7)", () => {
     expect(resolveGatewayEnv(good)).toMatchObject({ dingtalkLive: true, consoleCanApprove: false, consoleDemo: false, consoleToken: undefined });
     expect(resolveGatewayEnv(good).consoleUsers).toEqual({ ["a".repeat(32)]: "alice", ["b".repeat(32)]: "bob" });
     expect(() => resolveGatewayEnv({ ...good, CONSOLE_USERS: "alice:short" })).toThrow(/24/);
-    expect(resolveGatewayEnv({ ...good, CONSOLE_APPROVALS: "enabled" }).consoleCanApprove).toBe(true);
+    expect(() => resolveGatewayEnv({ ...good, CONSOLE_APPROVALS: "enabled" })).toThrow(/CONSOLE_TECH_APPROVERS/);
+    expect(() => resolveGatewayEnv({ ...good, CONSOLE_APPROVALS: "enabled", CONSOLE_TECH_APPROVERS: "mallory" })).toThrow(/mallory/);
+    const ok = resolveGatewayEnv({ ...good, CONSOLE_APPROVALS: "enabled", CONSOLE_TECH_APPROVERS: "alice" });
+    expect(ok).toMatchObject({ consoleCanApprove: true, consoleApprovers: { tech: ["alice"], finance: [] } });
+  });
+  it("placeholder console tokens are refused even when long enough (R3-M4)", () => {
+    for (const t of ["change-me-console-token-1234", "dev-console-token-xxxxxxxxxxxx", "example-token-aaaaaaaaaaaaaaaa"])
+      expect(() => resolveGatewayEnv({ ...good, CONSOLE_USERS: `alice:${t}` }), t).toThrow(/placeholder/);
   });
   it.each(["CONSOLE_USERS", "CONSOLE_ORIGINS", "DINGTALK_CLIENT_SECRET", "DINGTALK_CORP_ID", "TECH_APPROVERS", "FINANCE_APPROVERS", "DINGTALK_CARD_TEMPLATE_ID", "DINGTALK_TECH_APPROVAL_CONVERSATION"])(
     "live without %s refuses to start (no silent fixture fallback)",
@@ -352,11 +383,29 @@ describe("console API without a bundled shared token (R2-B5)", () => {
         ...(body ? { body: JSON.stringify(body) } : {}),
       });
     expect(await (await as("/api/session")).json()).toEqual({ ok: true, operator: "alice" });
+    // R3-B1: prototype member names are not operator tokens, nor internal tokens
+    for (const tok of ["toString", "constructor", "__proto__", "hasOwnProperty"]) {
+      expect((await app.request("/api/overview", { headers: { authorization: `Bearer ${tok}` } })).status, tok).toBe(401);
+      expect((await app.request("/internal/approvals", { method: "POST", headers: { authorization: `Bearer ${tok}` }, body: "{}" })).status, tok).toBe(401);
+    }
     hosts.finance.tasks.set("ap-1", { template: "ap-reconciler", events: [] });
     await as("/api/tasks/finance/ap-1/memory", { key: "k", value: "v", actor: "cfo" });
     expect(hostEvents("finance").at(-1)!.body.payload.actor).toBe("alice");
     await pushApproval();
     await as("/api/approvals/ob-1/decision", { action: "approve", actor: "cfo" });
+    expect(hostEvents("finance").at(-1)!.body.payload.actor).toBe("console:alice");
+  });
+
+  it("console approvals are scoped per domain to the named operators (R3-M4)", async () => {
+    const bob = "b".repeat(32);
+    const { app, pushApproval, hostEvents } = setup({ consoleToken: undefined, consoleUsers: { [alice]: "alice", [bob]: "bob" }, consoleApprovers: { tech: ["bob"], finance: ["alice"] } });
+    await pushApproval(); // a finance approval (ob-1)
+    const decide = (tok: string) =>
+      app.request("/api/approvals/ob-1/decision", { method: "POST", headers: { authorization: `Bearer ${tok}`, "content-type": "application/json" }, body: JSON.stringify({ action: "approve" }) });
+    const r = await decide(bob);
+    expect(r.status).toBe(403);
+    expect((await r.json()).error).toBe("APPROVER_FORBIDDEN");
+    expect((await decide(alice)).status).toBe(200);
     expect(hostEvents("finance").at(-1)!.body.payload.actor).toBe("console:alice");
   });
 

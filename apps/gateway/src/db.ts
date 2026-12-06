@@ -79,7 +79,7 @@ export class GatewayDb {
         dedupe_key TEXT NOT NULL UNIQUE,       -- business id (msgId / callbackId), not the transport frame id
         payload TEXT NOT NULL,
         frame_id TEXT,
-        status TEXT NOT NULL CHECK (status IN ('PENDING','DONE')),
+        status TEXT NOT NULL CHECK (status IN ('PENDING','DONE','DEAD')),   -- DEAD: gave up after maxAttempts
         attempts INTEGER NOT NULL DEFAULT 0,
         next_at INTEGER NOT NULL,
         last_status INTEGER, last_error TEXT,
@@ -126,6 +126,15 @@ export class GatewayDb {
       }
       return { kind: "busy" };
     }).immediate();
+  }
+
+  /**
+   * Startup only (the gateway is a single process): in-progress rows can only be left by a previous process that
+   * died mid-request, so drop them instead of making their retries wait out `staleMs`. The kernel and hosts dedupe
+   * on requestId, so the retry cannot double-apply.
+   */
+  releaseOrphanedClaims(): number {
+    return this.db.prepare("DELETE FROM idem WHERE status_code IS NULL").run().changes;
   }
 
   complete(requestId: string, statusCode: number, response: string) {
@@ -223,6 +232,9 @@ export class GatewayDb {
   }
   retryInbox(id: number, d: { status: number | null; error: string; nextAt: number }) {
     this.db.prepare("UPDATE inbox SET attempts=attempts+1, last_status=?, last_error=?, next_at=? WHERE id=?").run(d.status, d.error, d.nextAt, id);
+  }
+  deadInbox(id: number, d: { status: number | null; error: string; now: number }) {
+    this.db.prepare("UPDATE inbox SET status='DEAD', attempts=attempts+1, last_status=?, last_error=?, done_at=? WHERE id=?").run(d.status, d.error, d.now, id);
   }
   listInbox(status?: string, limit = 200): InboxItem[] {
     const rows = status

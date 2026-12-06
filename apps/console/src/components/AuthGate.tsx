@@ -27,7 +27,10 @@ export function AuthGate({ children }: { children: (operator: string, signOut: (
   }, [state.kind, check]);
 
   useEffect(() => {
-    const onUnauthorized = () => setState({ kind: "login", error: "会话已失效，请重新登录" });
+    const onUnauthorized = () => {
+      clearToken();
+      setState({ kind: "login", error: "会话已失效，请重新登录" });
+    };
     window.addEventListener("ll:unauthorized", onUnauthorized);
     return () => window.removeEventListener("ll:unauthorized", onUnauthorized);
   }, []);

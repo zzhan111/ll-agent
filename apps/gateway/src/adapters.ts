@@ -86,6 +86,11 @@ export function normalizeDingTalkMessage(body: any): Normalised<InboundText> {
   };
 }
 
+/** Who clicked a card button, across the field names DingTalk uses (userId / staffId / senderStaffId / operatorUserId). */
+export function cardActorOf(body: any): string | undefined {
+  return str(body?.userId) ?? str(body?.staffId) ?? str(body?.senderStaffId) ?? str(body?.operatorUserId) ?? undefined;
+}
+
 /**
  * DingTalk interactive-card callback:
  * `{outTrackId, userId, callbackId?, content:"{\"cardPrivateData\":{\"params\":{action,note,resume}}}"}`
@@ -110,7 +115,7 @@ export function normalizeDingTalkCardAction(body: any): Normalised<CardAction> {
   const rawAction = params.action ?? fromIds;
   const action = typeof rawAction === "string" ? (/reject/.test(rawAction) ? "reject" : /approve/.test(rawAction) ? "approve" : rawAction) : rawAction;
   if (action !== "approve" && action !== "reject") return { ok: false, error: `bad action: ${String(rawAction)}` };
-  const actor = str(body.userId) ?? str(body.staffId) ?? str(body.senderStaffId) ?? str(body.operatorUserId) ?? "unknown";
+  const actor = cardActorOf(body) ?? "unknown";
   const out: CardAction = { channel: "dingtalk", nativeId: str(body.callbackId), outboxId, action, actor };
   if (str(params.note)) out.note = String(params.note);
   if (typeof params.resume === "boolean") out.resume = params.resume;

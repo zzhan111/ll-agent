@@ -10,6 +10,8 @@ export interface GatewayEnvConfig {
   financeConversations: string[];
   approvalTargets: { tech?: string; finance?: string };
   consoleCanApprove: boolean;
+  /** live: CONSOLE_TECH_APPROVERS / CONSOLE_FINANCE_APPROVERS (operator names from CONSOLE_USERS) */
+  consoleApprovers: { tech: string[]; finance: string[] } | undefined;
   cardCorpCheck: "strict" | "when-present";
   /** token -> operator name, from CONSOLE_USERS="alice:<token>,bob:<token>" */
   consoleUsers: Record<string, string>;
@@ -28,6 +30,8 @@ export function parseConsoleUsers(v?: string): Record<string, string> {
     const token = entry.slice(i + 1).trim();
     if (i <= 0 || !/^[A-Za-z0-9._@-]{1,64}$/.test(name) || token.length < 24)
       throw new Error(`CONSOLE_USERS entry must be <name>:<token of 24+ chars>, got "${entry.slice(0, Math.max(i, 0))}:…"`);
+    if (isPlaceholder(token) || /change-?me|example|placeholder/i.test(token))
+      throw new Error(`CONSOLE_USERS: the token for ${name} is a placeholder; generate one with node scripts/init-intranet-env.mjs`);
     if (out[token]) throw new Error(`CONSOLE_USERS: duplicate token for ${name}`);
     out[token] = name;
   }
@@ -51,8 +55,11 @@ export function resolveGatewayEnv(env: Env): GatewayEnvConfig {
       tech: env.DINGTALK_TECH_APPROVAL_CONVERSATION?.trim() || undefined,
       finance: env.DINGTALK_FINANCE_APPROVAL_CONVERSATION?.trim() || undefined,
     },
-    // Live: the console shares one token and cannot identify a person, so it may approve only when opted in.
+    // Live: console approvals are opt-in, and then only for operators named per domain.
     consoleCanApprove: dingtalkLive ? env.CONSOLE_APPROVALS === "enabled" : env.CONSOLE_APPROVALS !== "disabled",
+    consoleApprovers: dingtalkLive
+      ? { tech: parseCsvEnv(env.CONSOLE_TECH_APPROVERS), finance: parseCsvEnv(env.CONSOLE_FINANCE_APPROVERS) }
+      : undefined,
     cardCorpCheck: env.DINGTALK_CARD_CORP_CHECK === "strict" ? "strict" : "when-present",
     consoleUsers: parseConsoleUsers(env.CONSOLE_USERS),
     consoleToken: dingtalkLive ? undefined : env.CONSOLE_TOKEN || "dev-console-token",
@@ -77,6 +84,12 @@ export function resolveGatewayEnv(env: Env): GatewayEnvConfig {
     missing.push("DINGTALK_TECH_CONVERSATIONS or DINGTALK_FINANCE_CONVERSATIONS");
   if (!Object.keys(conf.consoleUsers).length) missing.push("CONSOLE_USERS (live has no shared console token)");
   if (!conf.consoleOrigins.length) missing.push("CONSOLE_ORIGINS");
+  if (conf.consoleCanApprove) {
+    const names = new Set(Object.values(conf.consoleUsers));
+    const listed = [...conf.consoleApprovers!.tech, ...conf.consoleApprovers!.finance];
+    if (!listed.length) missing.push("CONSOLE_TECH_APPROVERS or CONSOLE_FINANCE_APPROVERS (CONSOLE_APPROVALS=enabled)");
+    for (const n of listed) if (!names.has(n)) missing.push(`console approver "${n}" (not in CONSOLE_USERS)`);
+  }
   for (const n of ["INTERNAL_TOKEN", "APPROVAL_SECRET", "ADMIN_TOKEN"])
     if (isPlaceholder(env[n])) missing.push(`${n} (dev/placeholder value)`);
   if (missing.length) throw new Error(`refusing to start gateway: DINGTALK_MODE=live is missing ${missing.join(", ")}`);
