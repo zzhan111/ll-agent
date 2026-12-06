@@ -52,6 +52,7 @@ describe("DingTalk Stream outbound client & card transport", () => {
       dingtalkCorpId: "corp-acme",
       dingtalkTechConversations: ["cid-tech-group"],
       approvers: { tech: ["tech-lead"], finance: ["fin-cfo"] },
+      approvalTargets: { tech: "cid-tech-approvals", finance: "cid-fin-approvals" },
       cardTransport: {
         async deliverCard(card, toUser) {
           delivered.push({ card, toUser });
@@ -168,6 +169,7 @@ describe("DingTalk Stream outbound client & card transport", () => {
         type: "CALLBACK",
         headers: { messageId: "m-cb", topic: "/v1.0/card/instances/callback" },
         data: JSON.stringify({
+          corpId: "corp-acme",
           outTrackId: "ob-stream-1",
           userId: "tech-lead",
           callbackId: "cb-stream-1",
@@ -209,6 +211,7 @@ describe("DingTalk Stream outbound client & card transport", () => {
     });
 
     const forbidden = await runtime.handleDingTalkStreamCard({
+      corpId: "corp-acme",
       outTrackId: "ob-fin",
       userId: "tech-lead",
       callbackId: "cb-bad",
@@ -218,6 +221,7 @@ describe("DingTalk Stream outbound client & card transport", () => {
     expect(forbidden.body.error).toBe("APPROVER_FORBIDDEN");
 
     const allowed = await runtime.handleDingTalkStreamCard({
+      corpId: "corp-acme",
       outTrackId: "ob-fin",
       userId: "fin-cfo",
       callbackId: "cb-ok",
@@ -271,5 +275,15 @@ describe("DingTalk Stream outbound client & card transport", () => {
     expect(ev.taskId).toBe("ap-1");
     expect(ev.approvals).toHaveLength(1);
     expect(ev.worldEffects).toHaveLength(1);
+  });
+
+  it("a redelivered Stream message (new frame messageId, same msgId) creates one task (M2)", async () => {
+    const { runtime, hosts } = setupRuntime();
+    const payload = { msgId: "dm-dup", conversationId: "cid-fin", msgtype: "text", text: { content: "对账 PO-1" } };
+    const r1 = await runtime.handleDingTalkStreamMessage(payload, "frame-1");
+    const r2 = await runtime.handleDingTalkStreamMessage(payload, "frame-2");
+    expect(r1.status).toBe(200);
+    expect(r2.body.duplicate).toBe(true);
+    expect(hosts.finance.tasks.size).toBe(1);
   });
 });

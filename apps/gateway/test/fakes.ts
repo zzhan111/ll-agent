@@ -112,6 +112,7 @@ export function setup(over: Partial<GatewayConfig> = {}) {
       dingtalk: TOKENS.dingtalkCallback,
       wecom: TOKENS.wecomCallback,
     },
+    approvers: { tech: ["manager-1", "lisi"], finance: ["manager-1", "lisi"] },
     clock: () => (t += 1),
     ...over,
   });

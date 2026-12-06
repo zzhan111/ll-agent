@@ -18,6 +18,10 @@ export interface ApprovalRecord {
   decidedAt: number | null;
   expiresAt: number | null;
   card: unknown;
+  /** Live card delivery reference; null until the card reached DingTalk (or when no transport is configured). */
+  cardRef: string | null;
+  /** Last live card delivery/update error, kept so it is visible and retryable. */
+  cardError: string | null;
 }
 
 export interface ImMessage {
@@ -69,6 +73,9 @@ export class GatewayDb {
     if (!approvalCols.some((c) => c.name === "expires_at")) {
       this.db.exec("ALTER TABLE approvals ADD COLUMN expires_at INTEGER");
     }
+    if (!approvalCols.some((c) => c.name === "card_ref")) this.db.exec("ALTER TABLE approvals ADD COLUMN card_ref TEXT");
+    if (!approvalCols.some((c) => c.name === "card_error")) this.db.exec("ALTER TABLE approvals ADD COLUMN card_error TEXT");
+    this.db.exec("CREATE INDEX IF NOT EXISTS approvals_task ON approvals(domain, task_id)");
   }
 
   close() {
@@ -143,6 +150,16 @@ export class GatewayDb {
     return rows.map(toApproval);
   }
 
+  listTaskApprovals(domain: Domain, taskId: string): ApprovalRecord[] {
+    return this.db.prepare("SELECT * FROM approvals WHERE domain=? AND task_id=? ORDER BY created_at, rowid").all(domain, taskId).map(toApproval);
+  }
+
+  setCardDelivery(outboxId: string, d: { ref?: string | null; error?: string | null }) {
+    this.db
+      .prepare("UPDATE approvals SET card_ref=COALESCE(?,card_ref), card_error=? WHERE outbox_id=?")
+      .run(d.ref ?? null, d.error ?? null, outboxId);
+  }
+
   countApprovals(status: string): number {
     return (this.db.prepare("SELECT COUNT(*) n FROM approvals WHERE status=?").get(status) as { n: number }).n;
   }
@@ -201,5 +218,7 @@ function toApproval(r: any): ApprovalRecord {
     decidedAt: r.decided_at,
     expiresAt: r.expires_at ?? null,
     card: r.card ? JSON.parse(r.card) : null,
+    cardRef: r.card_ref ?? null,
+    cardError: r.card_error ?? null,
   };
 }

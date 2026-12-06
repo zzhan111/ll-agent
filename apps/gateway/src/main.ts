@@ -1,12 +1,13 @@
 import { serve } from "@hono/node-server";
+import { resolveGatewayEnv } from "./config.js";
 import { GatewayDb } from "./db.js";
 import { createLiveDingTalkCardTransport, DingTalkStreamClient } from "./dingtalk-stream.js";
 import { createGatewayRuntime } from "./gateway.js";
 
 const env = process.env;
 const port = Number(env.PORT ?? 4000);
-const parseCsvEnv = (v?: string) => (v ? v.split(",").map((s) => s.trim()).filter(Boolean) : []);
-const dingtalkLive = env.DINGTALK_MODE === "live" && !!env.DINGTALK_CLIENT_ID && !!env.DINGTALK_CLIENT_SECRET;
+const conf = resolveGatewayEnv(env);
+const dingtalkLive = conf.dingtalkLive;
 
 const db = new GatewayDb(env.GATEWAY_DB ?? "./data/gateway.sqlite");
 const runtime = createGatewayRuntime({
@@ -29,38 +30,55 @@ const runtime = createGatewayRuntime({
     dingtalk: env.DINGTALK_CALLBACK_SECRET,
     wecom: env.WECOM_CALLBACK_SECRET,
   },
-  dingtalkCorpId: env.DINGTALK_CORP_ID,
-  approvers: {
-    tech: parseCsvEnv(env.TECH_APPROVERS),
-    finance: parseCsvEnv(env.FINANCE_APPROVERS),
-  },
-  dingtalkTechConversations: parseCsvEnv(env.DINGTALK_TECH_CONVERSATIONS),
+  dingtalkCorpId: env.DINGTALK_CORP_ID || undefined,
+  approvers: conf.approvers,
+  dingtalkTechConversations: conf.techConversations,
+  dingtalkFinanceConversations: conf.financeConversations,
+  dingtalkStrictInbound: dingtalkLive,
+  approvalTargets: conf.approvalTargets,
+  consoleCanApprove: conf.consoleCanApprove,
   cardTransport: dingtalkLive
     ? createLiveDingTalkCardTransport({
         clientId: env.DINGTALK_CLIENT_ID!,
         clientSecret: env.DINGTALK_CLIENT_SECRET!,
         apiBase: env.DINGTALK_API_BASE,
+        cardTemplateId: env.DINGTALK_CARD_TEMPLATE_ID,
       })
     : undefined,
 });
 
+let stream: DingTalkStreamClient | null = null;
 if (dingtalkLive) {
-  const stream = new DingTalkStreamClient({
+  stream = new DingTalkStreamClient({
     clientId: env.DINGTALK_CLIENT_ID!,
     clientSecret: env.DINGTALK_CLIENT_SECRET!,
     apiBase: env.DINGTALK_API_BASE,
     onBotMessage: async (payload, headers) => {
-      await runtime.handleDingTalkStreamMessage(payload, headers.messageId);
+      const r = await runtime.handleDingTalkStreamMessage(payload, headers.messageId);
+      if (r.status >= 500) throw new Error(`gateway ${r.status}: ${JSON.stringify(r.body).slice(0, 200)}`);
+      return r.body;
     },
     onCardCallback: async (payload, headers) => {
       const r = await runtime.handleDingTalkStreamCard(payload, headers.messageId);
+      if (r.status >= 500) throw new Error(`gateway ${r.status}: ${JSON.stringify(r.body).slice(0, 200)}`);
       return r.body;
     },
     log: (m) => console.log(m),
   });
-  stream.start().catch((e) => console.error(`[gateway] dingtalk stream start failed: ${(e as Error).message}`));
+  // start() keeps retrying with backoff after a failed first connect.
+  stream.start().catch((e) => console.error(`[gateway] dingtalk stream start failed, retrying: ${(e as Error).message}`));
 }
 
-serve({ fetch: runtime.app.fetch, port }, (i) =>
+const server = serve({ fetch: runtime.app.fetch, port }, (i) =>
   console.log(`[gateway] listening on :${i.port} (dingtalk=${dingtalkLive ? "stream-live" : "fixture"})`),
 );
+
+for (const sig of ["SIGINT", "SIGTERM"] as const) {
+  process.once(sig, () => {
+    stream?.stop();
+    server.close(() => {
+      db.close();
+      process.exit(0);
+    });
+  });
+}

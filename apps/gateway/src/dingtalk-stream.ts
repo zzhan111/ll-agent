@@ -1,5 +1,6 @@
 export interface DingTalkCardTransport {
-  deliverCard(card: any, toUser: string): Promise<{ cardRef?: string }>;
+  /** `target` is the approval group's openConversationId. */
+  deliverCard(card: any, target: string): Promise<{ cardRef?: string }>;
   updateCard(card: any): Promise<void>;
 }
 
@@ -7,13 +8,18 @@ export interface LiveCardTransportOptions {
   clientId: string;
   clientSecret: string;
   apiBase?: string;
+  /** The card template id registered on the DingTalk open platform (required for live delivery). */
+  cardTemplateId?: string;
   fetch?: typeof fetch;
   clock?: () => number;
+  timeoutMs?: number;
 }
 
 export function createLiveDingTalkCardTransport(opts: LiveCardTransportOptions): DingTalkCardTransport {
   const apiBase = (opts.apiBase ?? "https://api.dingtalk.com").replace(/\/+$/, "");
-  const doFetch = opts.fetch ?? fetch;
+  const rawFetch = opts.fetch ?? fetch;
+  const timeoutMs = opts.timeoutMs ?? 10_000;
+  const doFetch = (url: string, init: RequestInit) => rawFetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
   const now = opts.clock ?? Date.now;
   let cachedToken: { token: string; expiresAt: number } | null = null;
 
@@ -39,17 +45,17 @@ export function createLiveDingTalkCardTransport(opts: LiveCardTransportOptions):
   }
 
   return {
-    async deliverCard(card: any, toUser: string) {
+    async deliverCard(card: any, target: string) {
+      if (!target) throw new Error("dingtalk card delivery needs an approval conversation id");
       const token = await getAccessToken();
       const body = {
-        cardTemplateId: card.cardTemplateId,
+        cardTemplateId: opts.cardTemplateId ?? card.cardTemplateId,
         outTrackId: card.outTrackId,
         callbackType: "STREAM",
         cardData: card.cardData,
-        openSpaceId: card.openSpaceId ?? `dtv1.card//IM_GROUP.${toUser}`,
+        openSpaceId: `dtv1.card//IM_GROUP.${target}`,
         imGroupOpenSpaceModel: card.imGroupOpenSpaceModel ?? { supportForward: false },
         imGroupOpenDeliverModel: { robotCode: opts.clientId },
-        userId: toUser,
       };
       const r = await doFetch(`${apiBase}/v1.0/card/instances/createAndDeliver`, {
         method: "POST",
@@ -59,9 +65,18 @@ export function createLiveDingTalkCardTransport(opts: LiveCardTransportOptions):
         },
         body: JSON.stringify(body),
       });
-      if (!r.ok) {
-        const text = await r.text().catch(() => "");
-        throw new Error(`dingtalk createAndDeliver failed (${r.status}): ${text.slice(0, 200)}`);
+      const text = await r.text().catch(() => "");
+      if (!r.ok) throw new Error(`dingtalk createAndDeliver failed (${r.status}): ${text.slice(0, 200)}`);
+      // 200 with success:false / failed deliverResults is still a failed delivery.
+      let res: any = {};
+      try {
+        res = text ? JSON.parse(text) : {};
+      } catch {
+        /* keep {} */
+      }
+      const failed = (res.result?.deliverResults ?? []).filter((d: any) => d?.success === false);
+      if (res.success === false || failed.length) {
+        throw new Error(`dingtalk createAndDeliver rejected: ${text.slice(0, 200)}`);
       }
       return { cardRef: String(card.outTrackId ?? "") };
     },
@@ -118,7 +133,11 @@ export interface DingTalkStreamClientOptions {
   onBotMessage: (payload: any, headers: DingTalkStreamFrame["headers"]) => Promise<unknown> | unknown;
   onCardCallback: (payload: any, headers: DingTalkStreamFrame["headers"]) => Promise<unknown> | unknown;
   log?: (msg: string) => void;
+  /** Base reconnect delay; doubles per consecutive failure up to `maxReconnectDelayMs`, with jitter. 0 disables. */
   reconnectDelayMs?: number;
+  maxReconnectDelayMs?: number;
+  timeoutMs?: number;
+  random?: () => number;
 }
 
 const DEFAULT_SUBSCRIPTIONS = [
@@ -136,10 +155,13 @@ export class DingTalkStreamClient {
   private ws: StreamSocket | null = null;
   private stopped = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private failures = 0;
 
   constructor(private readonly opts: DingTalkStreamClientOptions) {
     this.apiBase = (opts.apiBase ?? "https://api.dingtalk.com").replace(/\/+$/, "");
-    this.doFetch = opts.fetch ?? fetch;
+    const rawFetch = opts.fetch ?? fetch;
+    const timeoutMs = opts.timeoutMs ?? 10_000;
+    this.doFetch = ((url: any, init: RequestInit = {}) => rawFetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) })) as typeof fetch;
     this.createWs = opts.createWebSocket ?? ((url) => new WebSocket(url) as unknown as StreamSocket);
     this.log = opts.log ?? (() => {});
     this.reconnectDelayMs = opts.reconnectDelayMs ?? 3000;
@@ -163,12 +185,24 @@ export class DingTalkStreamClient {
     return { endpoint: body.endpoint, ticket: body.ticket };
   }
 
+  /** Connects once; any later failure (open call or socket close) schedules a reconnect until `stop()`. */
   async start(): Promise<void> {
     this.stopped = false;
+    try {
+      await this.connect();
+    } catch (e) {
+      this.scheduleReconnect(e);
+      throw e;
+    }
+  }
+
+  private async connect(): Promise<void> {
     const { endpoint, ticket } = await this.openConnection();
+    if (this.stopped) return;
     const sep = endpoint.includes("?") ? "&" : "?";
     const ws = this.createWs(`${endpoint}${sep}ticket=${encodeURIComponent(ticket)}`);
     this.ws = ws;
+    this.failures = 0;
     ws.onmessage = (ev) => {
       void this.handleFrame(ev.data).catch((e) => this.log(`[dingtalk-stream] frame error: ${(e as Error).message}`));
     };
@@ -176,13 +210,23 @@ export class DingTalkStreamClient {
       this.log("[dingtalk-stream] websocket error");
     };
     ws.onclose = () => {
-      this.ws = null;
-      if (!this.stopped && this.reconnectDelayMs > 0) {
-        this.reconnectTimer = setTimeout(() => {
-          void this.start().catch((e) => this.log(`[dingtalk-stream] reconnect failed: ${(e as Error).message}`));
-        }, this.reconnectDelayMs);
-      }
+      if (this.ws === ws) this.ws = null;
+      this.scheduleReconnect(new Error("socket closed"));
     };
+  }
+
+  private scheduleReconnect(cause: unknown) {
+    if (this.stopped || this.reconnectDelayMs <= 0 || this.reconnectTimer) return;
+    const max = this.opts.maxReconnectDelayMs ?? 60_000;
+    const base = Math.min(max, this.reconnectDelayMs * 2 ** Math.min(this.failures, 16));
+    const delay = Math.round(base / 2 + (this.opts.random ?? Math.random)() * (base / 2));
+    this.failures++;
+    this.log(`[dingtalk-stream] reconnecting in ${delay}ms (${(cause as Error)?.message ?? cause})`);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.stopped) return;
+      this.connect().catch((e) => this.scheduleReconnect(e));
+    }, delay);
   }
 
   stop(): void {
@@ -197,20 +241,25 @@ export class DingTalkStreamClient {
     }
   }
 
-  private sendAck(messageId: string, data: unknown) {
+  private sendAck(messageId: string, data: unknown, code = 200, message = "OK") {
     if (!this.ws) return;
     this.ws.send(
       JSON.stringify({
-        code: 200,
+        code,
         headers: { contentType: "application/json", messageId },
-        message: "OK",
+        message,
         data: typeof data === "string" ? data : JSON.stringify(data ?? { ok: true }),
       }),
     );
   }
 
   async handleFrame(raw: unknown): Promise<void> {
-    const text = typeof raw === "string" ? raw : Buffer.isBuffer(raw) ? raw.toString("utf8") : String(raw ?? "");
+    const text =
+      typeof raw === "string"
+        ? raw
+        : raw instanceof ArrayBuffer || ArrayBuffer.isView(raw)
+          ? Buffer.from(raw instanceof ArrayBuffer ? raw : raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength)).toString("utf8")
+          : String(raw ?? "");
     if (!text) return;
     const frame = JSON.parse(text) as DingTalkStreamFrame;
     const messageId = frame.headers?.messageId ?? "";
@@ -225,15 +274,23 @@ export class DingTalkStreamClient {
       return;
     }
 
-    const payload = typeof frame.data === "string" ? JSON.parse(frame.data) : frame.data;
-    if (frame.type === "CALLBACK" && topic === "/v1.0/im/bot/messages/get") {
-      await this.opts.onBotMessage(payload, frame.headers);
-      this.sendAck(messageId, { ok: true });
+    if (frame.headers?.appId && frame.headers.appId !== this.opts.clientId) {
+      this.log(`[dingtalk-stream] dropping frame for foreign appId ${frame.headers.appId}`);
       return;
     }
-    if (frame.type === "CALLBACK" && topic === "/v1.0/card/instances/callback") {
-      const res = await this.opts.onCardCallback(payload, frame.headers);
-      this.sendAck(messageId, res ?? { ok: true });
+    const payload = typeof frame.data === "string" ? JSON.parse(frame.data) : frame.data;
+    const isBot = frame.type === "CALLBACK" && topic === "/v1.0/im/bot/messages/get";
+    const isCard = frame.type === "CALLBACK" && topic === "/v1.0/card/instances/callback";
+    if (isBot || isCard) {
+      // A handler that throws (e.g. the host is down) gets a non-200 ACK so DingTalk redelivers instead of
+      // the message being silently dropped; redelivery is deduped on the business msgId/callbackId.
+      try {
+        const res = await (isBot ? this.opts.onBotMessage : this.opts.onCardCallback)(payload, frame.headers);
+        this.sendAck(messageId, (isCard && res) || { ok: true });
+      } catch (e) {
+        this.log(`[dingtalk-stream] handler failed: ${(e as Error).message}`);
+        this.sendAck(messageId, { ok: false }, 500, String((e as Error).message).slice(0, 200));
+      }
       return;
     }
     if (messageId) {
