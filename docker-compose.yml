@@ -21,6 +21,7 @@ x-app: &app
 x-relay: &relay
   <<: *app
   command: node scripts/llm-relay.mjs
+  mem_limit: 512m          # LLM_RELAY_MAX_CONCURRENT (16) x 16 MiB bodies fits with room to spare
   environment: &relay-env
     PORT: 3425
     LLM_UPSTREAM: "${LLM_UPSTREAM:-}"

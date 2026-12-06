@@ -15,10 +15,12 @@ services:
 
   llm-relay-sandbox:
     image: ll-agent:local
+    pull_policy: never        # built locally by docker-compose.yml, never pulled
     user: "${LL_UID:-1000}:${LL_GID:-1000}"
     restart: unless-stopped
     working_dir: /app
     command: node scripts/llm-relay.mjs
+    mem_limit: 512m
     environment:
       PORT: 3425
       LLM_UPSTREAM: "${SANDBOX_LLM_UPSTREAM:-${LLM_UPSTREAM:-}}"
@@ -42,6 +44,7 @@ services:
       SANDBOX_MEMORY: "${SANDBOX_MEMORY:-2g}"
       SANDBOX_CPUS: "${SANDBOX_CPUS:-2}"
       SANDBOX_TIMEOUT_MS: "${SANDBOX_TIMEOUT_MS:-600000}"
+      SANDBOX_MAX_CONCURRENT: "${SANDBOX_MAX_CONCURRENT:-1}"   # >1 lets concurrent sandboxes reach each other on ll-sandbox
       SANDBOX_SCRATCH_DIR: /tmp/ll-sandbox   # never under /data: the SQLite backup walks that tree
       DOCKER_HOST: unix:///var/run/docker.sock
     volumes:
@@ -53,4 +56,5 @@ networks:
     name: ll-sandbox
     internal: true
     # ICC stays on: with enable_icc=false a sandbox could not reach llm-relay-sandbox on this bridge either.
-    # Sandboxes reach only each other and the relay; none of them holds a secret.
+    # Interim isolation: proxy-tech runs one sandbox at a time (SANDBOX_MAX_CONCURRENT=1), so no two sandboxes
+    # share this network. Planned: one --internal network per sandbox with the relay connected to it.

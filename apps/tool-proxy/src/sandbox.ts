@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
+import { constants as bufferConstants } from "node:buffer";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, rmSync } from "node:fs";
 import { isIP } from "node:net";
 import { tmpdir } from "node:os";
@@ -8,6 +9,8 @@ import { ToolError } from "./vault.js";
 import type { ProxyDb } from "./world.js";
 
 export const MAX_LOCAL_CHECK_ROUNDS = 2;
+/** Longest string V8 can build; larger text output is refused instead of throwing in a callback. */
+const MAX_STRING_LENGTH = bufferConstants.MAX_STRING_LENGTH;
 
 /** Paths a sandbox may never change, wherever they sit in the tree (matched case-insensitively). */
 export const PROTECTED_PATH_PATTERNS = [
@@ -238,6 +241,8 @@ export interface ExecOptions {
   input?: Buffer;
   env?: Record<string, string>;
   maxBytes?: number;
+  /** Binary stdout (tar streams): only `raw` is filled, `stdout` stays "" (no UTF-8 decode, no string size limit). */
+  binary?: boolean;
 }
 export type ExecFn = (cmd: string, args: string[], opts?: ExecOptions) => Promise<ExecResult>;
 
@@ -293,9 +298,18 @@ export const defaultExec: ExecFn = (cmd, args, opts = {}) =>
     });
     child.on("close", (code) => {
       clearTimeout(timer);
-      if (overflow) return reject(new ToolError("SANDBOX_OUTPUT_TOO_LARGE", `${cmd} ${args[0]} produced more than ${maxBytes} bytes`, 502));
-      const raw = Buffer.concat(out);
-      resolvePromise({ code: timedOut ? 124 : (code ?? 128), stdout: raw.toString("utf8"), stderr: Buffer.concat(err).toString("utf8"), raw, timedOut });
+      // Everything in here runs in an event callback: a throw would crash the proxy, so it must become a ToolError.
+      try {
+        if (overflow) return reject(new ToolError("SANDBOX_OUTPUT_TOO_LARGE", `${cmd} ${args[0]} produced more than ${maxBytes} bytes`, 502));
+        const raw = Buffer.concat(out);
+        out.length = 0;
+        if (!opts.binary && raw.length > MAX_STRING_LENGTH)
+          return reject(new ToolError("SANDBOX_OUTPUT_TOO_LARGE", `${cmd} ${args[0]} produced ${raw.length} bytes, too much to read as text`, 502));
+        const stdout = opts.binary ? "" : raw.toString("utf8");
+        resolvePromise({ code: timedOut ? 124 : (code ?? 128), stdout, stderr: Buffer.concat(err).toString("utf8"), raw, timedOut });
+      } catch (e) {
+        reject(new ToolError("SANDBOX_HOST_ERROR", `${cmd} ${args[0]}: ${(e as Error).message}`, 502));
+      }
     });
     child.stdin!.on("error", () => {});
     child.stdin!.end(opts.input ?? undefined);
@@ -313,17 +327,21 @@ export function assertSafeBaseRef(ref: string): string {
 }
 
 /** Rewrites every ustar header in place (fixing its checksum). Stops at the end-of-archive block. */
-function rewriteTarHeaders(tar: Buffer, edit: (header: Buffer) => void): Buffer {
+function rewriteTarHeaders(tar: Buffer, edit: (header: Buffer, body: Buffer) => void): Buffer {
   for (let off = 0; off + 512 <= tar.length; ) {
     const header = tar.subarray(off, off + 512);
     if (header.every((b) => b === 0)) break;
-    const size = parseInt(header.subarray(124, 136).toString("ascii").replace(/\0.*$/, "").trim() || "0", 8);
-    edit(header);
+    const sizeField = header.subarray(124, 136);
+    const size = sizeField[0]! & 0x80 ? NaN : parseInt(sizeField.toString("ascii").replace(/\0.*$/, "").trim() || "0", 8);
+    const end = off + 512 + Math.ceil(size / 512) * 512;
+    if (!Number.isSafeInteger(size) || size < 0 || end > tar.length)
+      throw new ToolError("SANDBOX_BAD_OUTPUT", `malformed tar header at offset ${off}`, 502);
+    edit(header, tar.subarray(off + 512, off + 512 + size));
     header.fill(0x20, 148, 156);
     let sum = 0;
     for (const b of header) sum += b;
     header.write(sum.toString(8).padStart(6, "0") + "\0 ", 148, "ascii");
-    off += 512 + Math.ceil(size / 512) * 512;
+    off = end;
   }
   return tar;
 }
@@ -346,9 +364,28 @@ export function chownTar(tar: Buffer, uid: number, gid: number): Buffer {
  * sandbox can chmod its own files to 0500 or 0000; without this the host could not extract or delete the copy.
  */
 export function normalizeTarModes(tar: Buffer): Buffer {
-  return rewriteTarHeaders(tar, (h) => {
+  const unsafePath = (p: string) => p.startsWith("/") || p.split("/").includes("..");
+  const cstr = (b: Buffer) => b.toString("utf8").replace(/\0.*$/s, "");
+  return rewriteTarHeaders(tar, (h, body) => {
     const type = String.fromCharCode(h[156] || 0x30);
-    if (type === "x" || type === "g") return; // pax extension headers
+    const refuse = (why: string) => {
+      throw new ToolError("OWNED_PATHS_VIOLATION", `sandbox output holds ${why}; only regular files, directories and symlinks may leave a sandbox`, 403);
+    };
+    if (type === "x" || type === "g") {
+      // pax records "<len> key=value\n": a path override must be as safe as a header name
+      for (const m of body.toString("utf8").matchAll(/\d+ (path|linkpath)=([^\n]*)\n/g)) if (unsafePath(m[2]!)) refuse(`a pax ${m[1]} outside the workspace (${m[2]})`);
+      return;
+    }
+    if (type === "L" || type === "K") {
+      if (unsafePath(cstr(body))) refuse(`a long name outside the workspace (${cstr(body)})`);
+      return;
+    }
+    const prefix = cstr(h.subarray(345, 500));
+    const name = (prefix ? `${prefix}/` : "") + cstr(h.subarray(0, 100));
+    if (unsafePath(name)) refuse(`an entry outside the workspace (${name})`);
+    // Symlinks pass here and are judged by the git-based fence (tracked repo symlinks are legitimate);
+    // hard links, devices, FIFOs and anything unknown never reach the disk.
+    if (!["0", "5", "2"].includes(type)) refuse(`a special file (tar type ${JSON.stringify(type)}): ${name}`);
     const mode = parseInt(h.subarray(100, 108).toString("ascii").replace(/\0.*$/, "").trim() || "0", 8);
     h.write(oct(type === "5" ? 0o755 : mode & 0o111 ? 0o755 : 0o644, 8), 100, "ascii");
   });
@@ -368,6 +405,13 @@ export function forceRemove(path: string) {
       st = lstatSync(p);
     } catch {
       return;
+    }
+    if (st.isFile()) {
+      try {
+        chmodSync(p, 0o600); // Windows refuses to delete read-only files
+      } catch {
+        /* reported by rmSync below */
+      }
     }
     if (!st.isDirectory()) return; // never follows symlinks
     try {
@@ -509,7 +553,7 @@ export function createDockerSandboxDriver(opts: DockerSandboxOptions): SandboxDr
     const out = outDir(id);
     removeScratch(id);
     mkdirSync(out, { recursive: true });
-    const copied = await must("docker", ["cp", `${id}:/workspace/.`, "-"], { timeoutMs: 120_000, maxBytes: 512 * 1024 * 1024 });
+    const copied = await must("docker", ["cp", `${id}:/workspace/.`, "-"], { timeoutMs: 120_000, maxBytes: 512 * 1024 * 1024, binary: true });
     await must("tar", ["-x", "-f", "-", "-C", out, "--no-same-owner", "--no-same-permissions"], { input: normalizeTarModes(copied.raw), timeoutMs: 120_000 });
 
     const env = { GIT_INDEX_FILE: indexFile(id) };
@@ -562,7 +606,7 @@ export function createDockerSandboxDriver(opts: DockerSandboxOptions): SandboxDr
       const baseSha = (await git(["rev-parse", "--verify", "--quiet", "--end-of-options", `${ref}^{commit}`])).stdout.trim();
       await cleanup(id); // leftovers of an earlier launch with the same key
       mkdirSync(scratch, { recursive: true });
-      const archive = await git(["archive", "--format=tar", baseSha], { maxBytes: 512 * 1024 * 1024, timeoutMs: 120_000 });
+      const archive = await git(["archive", "--format=tar", baseSha], { maxBytes: 512 * 1024 * 1024, timeoutMs: 120_000, binary: true });
       const tar = Buffer.concat([rootDirEntry(uid, gid), chownTar(archive.raw, uid, gid)]);
       const env = { ...input.env, ...(input.checks?.length ? { LL_CHECKS: input.checks.join(",") } : {}), HOME: "/tmp" };
       assertZeroSecretSandboxEnv(env);
@@ -587,6 +631,9 @@ export function createDockerSandboxDriver(opts: DockerSandboxOptions): SandboxDr
     async reattach(containerId, input) {
       const inspect = await exec("docker", ["inspect", "-f", "{{.State.Status}}", containerId]);
       if (inspect.code !== 0) {
+        // Only a container that is really gone means "relaunch"; a daemon hiccup must not kill a running sandbox.
+        if (!/no such (object|container)/i.test(inspect.stderr))
+          throw new ToolError("SANDBOX_HOST_ERROR", `docker inspect ${containerId} failed (${inspect.code}): ${inspect.stderr.slice(0, 300)}`, 502);
         await cleanup(containerId);
         return null;
       }
@@ -620,6 +667,11 @@ export class SandboxRunner {
   private readonly clock: () => number;
   private readonly log: (m: string) => void;
   private readonly inflight = new Map<string, Promise<SandboxBlueprintResult>>();
+  /** Containers running at once. Default 1: sandboxes share the ll-sandbox bridge (ICC must stay on for the LLM
+   * relay), so a single slot is what keeps one sandbox from reaching another. */
+  private readonly maxConcurrent: number;
+  private running = 0;
+  private readonly waiting: Array<() => void> = [];
 
   constructor(
     private readonly opts: {
@@ -629,12 +681,25 @@ export class SandboxRunner {
       driver?: SandboxDriver;
       clock?: () => number;
       log?: (m: string) => void;
+      maxConcurrent?: number;
     },
   ) {
+    this.maxConcurrent = Math.max(1, opts.maxConcurrent ?? 1);
     this.llmProxyUrl = assertInferenceOnlyUrl(opts.llmProxyUrl ?? "http://127.0.0.1:3425/v1", opts.llmAllowedHosts);
     this.driver = opts.driver ?? createFixtureSandboxDriver();
     this.clock = opts.clock ?? Date.now;
     this.log = opts.log ?? ((m) => console.error(m));
+  }
+
+  private async withSlot<T>(fn: () => Promise<T>): Promise<T> {
+    while (this.running >= this.maxConcurrent) await new Promise<void>((r) => this.waiting.push(r));
+    this.running++;
+    try {
+      return await fn();
+    } finally {
+      this.running--;
+      this.waiting.shift()?.();
+    }
   }
 
   private async cleanup(containerId: string | null | undefined) {
@@ -676,12 +741,14 @@ export class SandboxRunner {
     const work = (async (): Promise<SandboxBlueprintResult> => {
       let res: SandboxDriverResult | null = null;
       try {
-        if (recovering && this.driver.reattach) res = await this.driver.reattach(containerId, runInput);
-        const reattached = !!res;
-        if (!res) {
+        let reattached = false;
+        res = await this.withSlot(async () => {
+          const again = recovering && this.driver.reattach ? await this.driver.reattach(containerId, runInput) : null;
+          reattached = !!again;
+          if (again) return again;
           if (recovering) db.relaunchSandboxJob(input.idemKey, this.clock());
-          res = await this.driver.run(runInput);
-        }
+          return this.driver.run(runInput);
+        });
         const checks = { summary: res.checksSummary, rounds: res.rounds };
         try {
           checkedRounds(res.rounds);

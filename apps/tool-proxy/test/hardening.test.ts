@@ -1,4 +1,5 @@
 import { approvalProof } from "@ll/durable-kernel";
+import { constants as bufferConstants } from "node:buffer";
 import { execFileSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -15,6 +16,7 @@ import {
   createProxyApp,
   defaultExec,
   forceRemove,
+  normalizeTarModes,
   ProxyDb,
   resolveProxyEnv,
   sandboxContainerId,
@@ -23,6 +25,7 @@ import {
   type ExecFn,
   type SandboxBlueprintInput,
   type SandboxDriverResult,
+  type SandboxRunInput,
 } from "../src/index.js";
 
 const SECRET = "appr-secret";
@@ -364,6 +367,38 @@ describe("docker sandbox driver: host-side isolation (B1, R2-B1)", () => {
     expect(readdirSync(scratch)).toEqual([]);
   });
 
+  it.skipIf(process.platform === "win32")("a FIFO from the sandbox is refused before anything is extracted on the host (R4-M3)", async () => {
+    const repo = gitRepo();
+    const scratch = tmp("sb-scratch-");
+    const { exec, calls } = fakeDocker((ws) => execFileSync("mkfifo", [join(ws, "src/a.ts.pipe")]));
+    const extracted: string[][] = [];
+    const spy: ExecFn = (cmd, args, o) => (cmd === "tar" && extracted.push(args), exec(cmd, args, o));
+    const p = new SandboxRunner({ db: new ProxyDb(":memory:"), log: () => {}, driver: createDockerSandboxDriver({ image: "sb:1", repoRoot: repo, scratchDir: scratch, exec: spy }) }).runBlueprint(input);
+    await expect(p).rejects.toMatchObject({ code: "OWNED_PATHS_VIOLATION", status: 403, message: expect.stringMatching(/special file/) });
+    expect(extracted).toEqual([]);
+    expect(calls.some((c) => c[0] === "cp" && c[2] === "-")).toBe(true);
+    expect(readdirSync(scratch)).toEqual([]);
+  });
+
+  it("tar headers with a bad size or an escaping name are refused (R4-M3)", () => {
+    const header = (name: string, size: string, type = "0") => {
+      const h = Buffer.alloc(512);
+      h.write(name, 0, "utf8");
+      h.write("0000644\0", 100, "ascii");
+      h.write(size, 124, "ascii");
+      h.write(type, 156, "ascii");
+      h.write("ustar\0" + "00", 257, "ascii");
+      return h;
+    };
+    const end = Buffer.alloc(1024);
+    expect(() => normalizeTarModes(Buffer.concat([header("a", "zz\0"), end]))).toThrow(expect.objectContaining({ code: "SANDBOX_BAD_OUTPUT" }));
+    expect(() => normalizeTarModes(Buffer.concat([header("a", "00000077777\0"), end]))).toThrow(expect.objectContaining({ code: "SANDBOX_BAD_OUTPUT" }));
+    expect(() => normalizeTarModes(Buffer.concat([header("../x", "00000000000\0"), end]))).toThrow(expect.objectContaining({ code: "OWNED_PATHS_VIOLATION" }));
+    expect(() => normalizeTarModes(Buffer.concat([header("dev", "00000000000\0", "3"), end]))).toThrow(expect.objectContaining({ code: "OWNED_PATHS_VIOLATION" }));
+    const ok = normalizeTarModes(Buffer.concat([header("src/a.ts", "00000000000\0"), end]));
+    expect(ok.subarray(100, 107).toString()).toBe("0000644");
+  });
+
   it("a container left in 'created' by a crash mid-copy is discarded and relaunched, never started (R3-B3)", async () => {
     const repo = gitRepo();
     const scratch = tmp("sb-scratch-");
@@ -418,6 +453,36 @@ describe("docker sandbox driver: host-side isolation (B1, R2-B1)", () => {
     await expect(p).rejects.toMatchObject({ code: "SANDBOX_HOST_ERROR", status: 502 });
   });
 
+  it("sandboxes run one at a time by default (ICC stays on, so a slot is the isolation) (R4)", async () => {
+    let live = 0;
+    let peak = 0;
+    const driver = {
+      run: async (i: SandboxRunInput) => {
+        peak = Math.max(peak, ++live);
+        await new Promise((r) => setTimeout(r, 20));
+        live--;
+        return ok({ containerId: i.containerId });
+      },
+    };
+    const r = new SandboxRunner({ db: new ProxyDb(":memory:"), driver });
+    await Promise.all([1, 2, 3].map((n) => r.runBlueprint({ ...input, idemKey: `k${n}` })));
+    expect(peak).toBe(1);
+    const r2 = new SandboxRunner({ db: new ProxyDb(":memory:"), driver, maxConcurrent: 3 });
+    peak = 0;
+    await Promise.all([1, 2, 3].map((n) => r2.runBlueprint({ ...input, idemKey: `k${n}` })));
+    expect(peak).toBe(3);
+  });
+
+  it("a docker daemon error during reattach is a 502, not a relaunch next to a live container", async () => {
+    const db = new ProxyDb(":memory:");
+    db.insertSandboxJob({ idemKey: input.idemKey, taskId: "sre-1", containerId: "ll-sb-x", startedAt: 1 });
+    const exec: ExecFn = async (cmd, args) =>
+      cmd === "docker" && args[0] === "inspect" ? { code: 1, stdout: "", stderr: "Cannot connect to the Docker daemon", raw: Buffer.alloc(0) } : { code: 0, stdout: "", stderr: "", raw: Buffer.alloc(0) };
+    const p = new SandboxRunner({ db, log: () => {}, driver: createDockerSandboxDriver({ image: "sb:1", repoRoot: tmp("r-"), scratchDir: tmp("s-"), exec }) }).runBlueprint(input);
+    await expect(p).rejects.toMatchObject({ code: "SANDBOX_HOST_ERROR", status: 502 });
+    expect(db.getSandboxJob(input.idemKey)!.launch_count).toBe(1);
+  });
+
   it("a DONE row whose container survived a crash is cleaned up on the next call", async () => {
     const db = new ProxyDb(":memory:");
     const cleaned: string[] = [];
@@ -438,6 +503,15 @@ describe("host command runner (R2-B2)", () => {
     await expect(defaultExec("definitely-not-a-binary-xyz", [])).rejects.toMatchObject({ code: "SANDBOX_TOOL_MISSING", status: 502 });
     await expect(defaultExec(process.execPath, ["-e", "process.stdout.write('x'.repeat(5000))"], { maxBytes: 1000 })).rejects.toMatchObject({ code: "SANDBOX_OUTPUT_TOO_LARGE" });
   });
+  it("output just over V8's string limit is a ToolError as text and readable as binary, never a crash (R4-B2)", async () => {
+    // MAX_STRING_LENGTH is 24 bytes below 512 MiB: a tar of exactly that size used to throw inside the close callback.
+    const n = bufferConstants.MAX_STRING_LENGTH + 1;
+    const big = ["-e", `const b = Buffer.alloc(1 << 20, 120); let left = ${n}; (function w() { while (left > 0) { const c = b.subarray(0, Math.min(left, b.length)); left -= c.length; if (!process.stdout.write(c)) return process.stdout.once("drain", w); } })();`];
+    const opts = { maxBytes: 512 * 1024 * 1024, timeoutMs: 60_000 };
+    await expect(defaultExec(process.execPath, big, opts)).rejects.toMatchObject({ code: "SANDBOX_OUTPUT_TOO_LARGE", status: 502 });
+    const bin = await defaultExec(process.execPath, big, { ...opts, binary: true });
+    expect([bin.code, bin.raw.length, bin.stdout]).toEqual([0, n, ""]);
+  }, 120_000);
   it("a docker wait timeout becomes 504 SANDBOX_TIMEOUT through the proxy, and the idem row is not left IN_FLIGHT", async () => {
     const repo = gitRepo();
     const { exec } = fakeDocker(() => {});

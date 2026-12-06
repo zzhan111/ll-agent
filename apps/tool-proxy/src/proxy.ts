@@ -66,7 +66,7 @@ export function createProxyApp(cfg: ProxyConfig) {
   const app = new Hono();
   const err = (c: any, status: number, code: string, message: string, extra: Record<string, string> = {}) =>
     c.json({ ok: false, error: { code, message } }, status, extra);
-  const bearer = (c: any) => (c.req.header("authorization") ?? "").replace(/^Bearer\s+/i, "");
+  const bearer = (c: any) => /^Bearer\s+(.+)$/i.exec(c.req.header("authorization") ?? "")?.[1] ?? ""; // a bare token is not a bearer token
 
   app.get("/health", (c) => c.json({ ok: true, domain: cfg.domain }));
 
