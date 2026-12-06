@@ -1,6 +1,6 @@
 import { approvalProof } from "@ll/durable-kernel";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -9,7 +9,9 @@ import {
   assertOwnedPaths,
   createDockerSandboxDriver,
   createFileFinanceLedger,
+  createFixtureGiteeAdapter,
   createLiveDingTalkSender,
+  createLiveGiteeAdapter,
   createProxyApp,
   defaultExec,
   ProxyDb,
@@ -18,6 +20,7 @@ import {
   SandboxRunner,
   Vault,
   type ExecFn,
+  type SandboxBlueprintInput,
   type SandboxDriverResult,
 } from "../src/index.js";
 
@@ -68,12 +71,17 @@ describe("inference-only LLM URL (M1)", () => {
     "http://llm:3425/v1/_world",
     "http://llm:3425/",
     "http://llm:3425/v1?x=/internal",
+    "http://gateway.:4000/v1",
+    "http://proxy-tech.ll-agent_tech:4101/v1",
+    "http://169.254.169.254/v1",
   ])("%s is refused", (u) => {
     expect(() => assertInferenceOnlyUrl(u)).toThrow(expect.objectContaining({ code: "UNSAFE_LLM_PROXY_URL" }));
   });
   it("accepts a /v1 base and enforces an optional host allowlist", () => {
     expect(assertInferenceOnlyUrl("http://llm-gw:3425/v1/")).toBe("http://llm-gw:3425/v1");
     expect(() => assertInferenceOnlyUrl("http://other:3425/v1", ["llm-gw:3425"])).toThrow(/allowlist/);
+    expect(() => assertInferenceOnlyUrl("http://127.0.0.1:4000/v1", ["llm-gw:3425"])).toThrow(/allowlist/);
+    expect(assertInferenceOnlyUrl("http://LLM-GW.:3425/v1", ["llm-gw:3425"])).toBe("http://llm-gw:3425/v1");
   });
 });
 
@@ -86,7 +94,7 @@ const ok = (over: Partial<SandboxDriverResult> = {}): SandboxDriverResult => ({
   rounds: 1,
   ...over,
 });
-const input = { taskId: "sre-1", idemKey: "sre-1:sb", taskPrompt: "fix", ownedPaths: ["src/**"] };
+const input: SandboxBlueprintInput = { taskId: "sre-1", idemKey: "sre-1:sb", taskPrompt: "fix", ownedPaths: ["src/**"] };
 
 describe("sandbox_jobs through the real runBlueprint path (B2, M7)", () => {
   it("persists the container id before launch, and a restarted proxy re-attaches instead of launching again", async () => {
@@ -169,7 +177,7 @@ describe("sandbox_jobs through the real runBlueprint path (B2, M7)", () => {
   });
 });
 
-// ------------------------------------------------------------------ docker driver on real git worktrees
+// ------------------------------------------------------------------ docker driver with real git
 
 function gitRepo(): string {
   const repo = tmp("sb-repo-");
@@ -184,96 +192,188 @@ function gitRepo(): string {
   return repo;
 }
 
-/** Real git; `docker` is faked: `run` executes `act` against the mounted worktree like a container would. */
+/**
+ * Real git and a real tar; `docker` is emulated: each container is a directory whose /workspace receives the
+ * streamed archive (`cp -a -`), `start` runs `act` against it like the sandbox image would, `cp` copies it out.
+ */
 function fakeDocker(act: (workspace: string) => void, report: unknown = { checksSummary: "typecheck ✔", rounds: 1, changedFiles: ["src/a.ts"] }) {
   const calls: string[][] = [];
-  const containers = new Map<string, string>();
+  const root = tmp("fake-docker-");
+  const containers = new Map<string, { dir: string; base: string; state: string }>();
+  const ok = (stdout = "") => ({ code: 0, stdout, stderr: "", raw: Buffer.from(stdout) });
   const exec: ExecFn = async (cmd, args, o) => {
     if (cmd !== "docker") return defaultExec(cmd, args, o);
     calls.push(args);
     const [sub] = args;
-    if (sub === "run") {
-      const mount = args[args.indexOf("-v") + 1]!.split(":")[0]!;
+    if (sub === "create") {
       const name = args[args.indexOf("--name") + 1]!;
-      act(mount);
-      containers.set(name, mount);
-      return { code: 0, stdout: `${name}\n`, stderr: "" };
+      const base = args.find((a) => a.startsWith("ll.base="))!.slice("ll.base=".length);
+      const dir = join(root, name);
+      mkdirSync(join(dir, "workspace"), { recursive: true });
+      containers.set(name, { dir, base, state: "created" });
+      return ok(`${name}\n`);
     }
-    if (sub === "wait") return { code: 0, stdout: "0\n", stderr: "" };
-    if (sub === "logs") return { code: 0, stdout: `building...\n${JSON.stringify(report)}\n`, stderr: "" };
-    if (sub === "inspect") return containers.has(args[3]!) ? { code: 0, stdout: "exited\n", stderr: "" } : { code: 1, stdout: "", stderr: "no such" };
-    if (sub === "rm") return (containers.delete(args[2]!), { code: 0, stdout: "", stderr: "" });
-    return { code: 0, stdout: "", stderr: "" };
+    const name = (sub === "cp" ? (args[1] === "-a" ? args[3]! : args[1]!) : args[args.length - 1]!).split(":")[0]!;
+    const c = containers.get(name);
+    if (sub === "rm") return (containers.delete(name), ok());
+    if (!c) return { code: 1, stdout: "", stderr: "No such container", raw: Buffer.alloc(0) };
+    if (sub === "cp" && args[1] === "-a") {
+      execFileSync("tar", ["-x", "-C", join(c.dir, "workspace")], { input: o!.input });
+      return ok();
+    }
+    if (sub === "cp") {
+      execFileSync("cp", ["-a", join(c.dir, "workspace") + "/.", args[2]!]);
+      return ok();
+    }
+    if (sub === "start") {
+      act(join(c.dir, "workspace"));
+      c.state = "exited";
+      return ok();
+    }
+    if (sub === "inspect") return ok(args[2]!.includes("ll.base") ? `${c.base}\n` : `${c.state}\n`);
+    if (sub === "wait") return ok("0\n");
+    if (sub === "logs") return ok(`building...\n${typeof report === "string" ? report : JSON.stringify(report)}\n`);
+    return ok();
   };
-  return { exec, calls };
+  return { exec, calls, containers };
 }
 
-describe("docker sandbox driver: host-side worktree isolation (B1)", () => {
-  const run = (repo: string, exec: ExecFn) =>
+describe("docker sandbox driver: host-side isolation (B1, R2-B1)", () => {
+  const run = (repo: string, exec: ExecFn, over: Partial<typeof input> = {}) =>
     new SandboxRunner({
       db: new ProxyDb(":memory:"),
-      driver: createDockerSandboxDriver({ image: "sb:1", repoRoot: repo, worktreeRoot: tmp("sb-wt-"), exec }),
-    }).runBlueprint(input);
+      log: () => {},
+      driver: createDockerSandboxDriver({ image: "sb:1", repoRoot: repo, scratchDir: tmp("sb-scratch-"), exec }),
+    }).runBlueprint({ ...input, ...over });
 
-  it("mounts only a per-job worktree, derives changes with git, commits them, never touches the main checkout", async () => {
+  it("streams the base commit into the container, derives changes with git, commits them, never touches the checkout", async () => {
     const repo = gitRepo();
-    const { exec, calls } = fakeDocker((ws) => writeFileSync(join(ws, "src/a.ts"), "export const a = 2;\n"));
+    const { exec, calls, containers } = fakeDocker((ws) => writeFileSync(join(ws, "src/a.ts"), "export const a = 2;\n"));
     const r = await run(repo, exec);
-    const runArgs = calls.find((c) => c[0] === "run")!;
-    expect(runArgs).toEqual(expect.arrayContaining(["--memory", "--pids-limit", "--user", "--cap-drop=ALL", "--read-only"]));
-    expect(runArgs.join(" ")).not.toContain(`${repo}:/workspace`);
-    expect(runArgs).not.toContain("--rm");
+    const createArgs = calls.find((c) => c[0] === "create")!;
+    expect(createArgs).toEqual(expect.arrayContaining(["--memory", "--pids-limit", "--user", "--cap-drop=ALL", "--read-only"]));
+    expect(createArgs.join(" ")).not.toContain(repo);
+    expect(createArgs).not.toContain("-v");
     expect(r.changedFiles).toEqual(["src/a.ts"]);
     expect(execFileSync("git", ["-C", repo, "show", `${r.candidateSha}:src/a.ts`], { encoding: "utf8" })).toBe("export const a = 2;\n");
+    expect(execFileSync("git", ["-C", repo, "rev-parse", `refs/ll-sandbox/${r.containerId}`], { encoding: "utf8" }).trim()).toBe(r.candidateSha);
     expect(readFileSync(join(repo, "src/a.ts"), "utf8")).toBe("export const a = 1;\n");
     expect(execFileSync("git", ["-C", repo, "status", "--porcelain"], { encoding: "utf8" })).toBe("");
+    expect(containers.size).toBe(0); // removed after DONE was persisted
   });
 
-  it("ignores the container's self-reported changedFiles: a hidden protected edit is caught and discarded", async () => {
+  it("archive files are owned by the sandbox user, not root", async () => {
     const repo = gitRepo();
+    let owner = -1;
     const { exec } = fakeDocker((ws) => {
+      const tarOut = execFileSync("tar", ["-tvf", "-"], { input: execFileSync("tar", ["-c", "--numeric-owner", "-C", ws, "src/a.ts"]) }).toString();
+      owner = Number(/\s(\d+)\/\d+\s/.exec(tarOut)?.[1]);
+      writeFileSync(join(ws, "src/a.ts"), "y\n");
+    });
+    await run(repo, exec);
+    expect([1000, process.getuid?.()]).toContain(owner);
+  });
+
+  it("ignores the container's self-reported changedFiles: a hidden protected edit is caught", async () => {
+    const repo = gitRepo();
+    const { exec, containers } = fakeDocker((ws) => {
       writeFileSync(join(ws, "src/a.ts"), "x\n");
       writeFileSync(join(ws, "docs/invariants.json"), '{"pwned":true}\n');
     });
     await expect(run(repo, exec)).rejects.toMatchObject({ code: "OWNED_PATHS_VIOLATION" });
     expect(readFileSync(join(repo, "docs/invariants.json"), "utf8")).toBe("{}\n");
-    expect(execFileSync("git", ["-C", repo, "worktree", "list"], { encoding: "utf8" }).trim().split("\n")).toHaveLength(1);
+    expect(containers.size).toBe(0);
+    expect(execFileSync("git", ["-C", repo, "for-each-ref", "refs/ll-sandbox"], { encoding: "utf8" })).toBe("");
   });
 
-  it("refuses symlinks planted inside owned paths", async () => {
+  it("refuses symlinks planted inside owned paths, and files named like pathspec magic are taken literally", async () => {
     const repo = gitRepo();
     const { exec } = fakeDocker((ws) => symlinkSync("/etc/passwd", join(ws, "src/link.ts")));
     await expect(run(repo, exec)).rejects.toMatchObject({ code: "OWNED_PATHS_VIOLATION", message: expect.stringMatching(/symlink/) });
+    const { exec: exec2 } = fakeDocker((ws) => writeFileSync(join(ws, "src/:(top)x.ts"), "1\n"));
+    expect((await run(gitRepo(), exec2)).changedFiles).toEqual(["src/:(top)x.ts"]);
   });
 
-  it("refuses a rewritten worktree .git file (would redirect host git to another repo)", async () => {
+  it.each(["--lock", "--no-checkout", "-b", "HEAD:src", "a..b", "x y"])("refuses option-like or unsafe base_ref %j before running git", async (ref) => {
     const repo = gitRepo();
-    const { exec } = fakeDocker((ws) => writeFileSync(join(ws, ".git"), "gitdir: /tmp/evil\n"));
-    await expect(run(repo, exec)).rejects.toMatchObject({ code: "OWNED_PATHS_VIOLATION", message: expect.stringMatching(/\.git/) });
+    const { exec, calls } = fakeDocker(() => {});
+    await expect(run(repo, exec, { baseRef: ref })).rejects.toMatchObject({ code: "BAD_ARGS", status: 400 });
+    expect(calls).toHaveLength(0);
   });
 
-  it("non-JSON container output is a clean 502, not a crash", async () => {
+  it("an unknown base_ref is a clean error; a real one is resolved to its commit", async () => {
     const repo = gitRepo();
-    const { exec } = fakeDocker(() => {}, "not json");
-    await expect(run(repo, exec)).rejects.toMatchObject({ code: "SANDBOX_BAD_OUTPUT", status: 502 });
+    await expect(run(repo, fakeDocker(() => {}).exec, { baseRef: "no-such-branch" })).rejects.toMatchObject({ code: "SANDBOX_HOST_ERROR" });
+    const r = await run(repo, fakeDocker((ws) => writeFileSync(join(ws, "src/a.ts"), "z\n")).exec, { baseRef: "main" });
+    expect(r.baseSha).toBe(execFileSync("git", ["-C", repo, "rev-parse", "main"], { encoding: "utf8" }).trim());
   });
 
-  it("re-attaches to a container a crashed proxy left behind and collects its worktree", async () => {
+  it.each([
+    ["not json", "SANDBOX_BAD_OUTPUT", 502],
+    [{ rounds: 0 }, "SANDBOX_BAD_OUTPUT", 502],
+    [{ rounds: -1 }, "SANDBOX_BAD_OUTPUT", 502],
+    [{ rounds: 3 }, "CHECK_FUSE_TRIPPED", 429],
+  ])("container report %j -> %s", async (report, code, status) => {
     const repo = gitRepo();
-    const wtRoot = tmp("sb-wt-");
-    const { exec, calls } = fakeDocker((ws) => writeFileSync(join(ws, "src/a.ts"), "export const a = 3;\n"));
+    const { exec } = fakeDocker((ws) => writeFileSync(join(ws, "src/a.ts"), "q\n"), report);
+    await expect(run(repo, exec)).rejects.toMatchObject({ code, status });
+    expect(execFileSync("git", ["-C", repo, "for-each-ref", "refs/ll-sandbox"], { encoding: "utf8" })).toBe("");
+  });
+
+  it("re-attaches to a container a crashed proxy left behind", async () => {
+    const repo = gitRepo();
+    const scratch = tmp("sb-scratch-");
+    const { exec, calls, containers } = fakeDocker((ws) => writeFileSync(join(ws, "src/a.ts"), "export const a = 3;\n"));
     const db = new ProxyDb(":memory:");
     // process 1: the container is started, then the proxy dies before `docker wait` returns
     const hanging: ExecFn = (cmd, args, o) => (cmd === "docker" && args[0] === "wait" ? new Promise(() => {}) : exec(cmd, args, o));
-    const driver1 = createDockerSandboxDriver({ image: "sb:1", repoRoot: repo, worktreeRoot: wtRoot, exec: hanging });
+    const driver1 = createDockerSandboxDriver({ image: "sb:1", repoRoot: repo, scratchDir: scratch, exec: hanging });
     void new SandboxRunner({ db, driver: driver1 }).runBlueprint(input);
-    for (let i = 0; i < 50 && !calls.some((c) => c[0] === "run"); i++) await new Promise((r) => setTimeout(r, 20));
+    for (let i = 0; i < 100 && !calls.some((c) => c[0] === "start"); i++) await new Promise((r) => setTimeout(r, 20));
     // process 2
-    const driver2 = createDockerSandboxDriver({ image: "sb:1", repoRoot: repo, worktreeRoot: wtRoot, exec });
+    const driver2 = createDockerSandboxDriver({ image: "sb:1", repoRoot: repo, scratchDir: scratch, exec });
     const r = await new SandboxRunner({ db, driver: driver2 }).runBlueprint(input);
     expect(r).toMatchObject({ reattached: true, launchCount: 1, changedFiles: ["src/a.ts"] });
-    expect(calls.filter((c) => c[0] === "run")).toHaveLength(1);
-    expect(existsSync(join(wtRoot, sandboxContainerId(input.idemKey)))).toBe(false);
+    expect(calls.filter((c) => c[0] === "create")).toHaveLength(1);
+    expect(containers.size).toBe(0);
+  });
+
+  it("a DONE row whose container survived a crash is cleaned up on the next call", async () => {
+    const db = new ProxyDb(":memory:");
+    const cleaned: string[] = [];
+    db.insertSandboxJob({ idemKey: input.idemKey, taskId: "sre-1", containerId: "ll-sb-left", startedAt: 1 });
+    db.finishSandboxJob(input.idemKey, { status: "DONE", result: ok({ containerId: "ll-sb-left" }), finishedAt: 2 });
+    const r = await new SandboxRunner({ db, driver: { run: async () => ok(), cleanup: async (id) => void cleaned.push(id) } }).runBlueprint(input);
+    expect(r.candidateSha).toBe("sha-1");
+    expect(cleaned).toEqual(["ll-sb-left"]);
+  });
+});
+
+describe("host command runner (R2-B2)", () => {
+  it("a timeout resolves with timedOut/124 instead of rejecting", async () => {
+    const r = await defaultExec("sleep", ["5"], { timeoutMs: 100 });
+    expect(r).toMatchObject({ code: 124, timedOut: true });
+  });
+  it("a missing binary is a ToolError, oversized output is a ToolError", async () => {
+    await expect(defaultExec("definitely-not-a-binary-xyz", [])).rejects.toMatchObject({ code: "SANDBOX_TOOL_MISSING", status: 502 });
+    await expect(defaultExec("head", ["-c", "5000", "/dev/zero"], { maxBytes: 1000 })).rejects.toMatchObject({ code: "SANDBOX_OUTPUT_TOO_LARGE" });
+  });
+  it("a docker wait timeout becomes 504 SANDBOX_TIMEOUT through the proxy, and the idem row is not left IN_FLIGHT", async () => {
+    const repo = gitRepo();
+    const { exec } = fakeDocker(() => {});
+    const slow: ExecFn = (cmd, args, o) =>
+      cmd === "docker" && args[0] === "wait" ? Promise.resolve({ code: 124, stdout: "", stderr: "", raw: Buffer.alloc(0), timedOut: true }) : exec(cmd, args, o);
+    const db = new ProxyDb(":memory:");
+    const sandbox = new SandboxRunner({ db, log: () => {}, driver: createDockerSandboxDriver({ image: "sb:1", repoRoot: repo, scratchDir: tmp("s-"), exec: slow }) });
+    const app = createProxyApp({ domain: "tech", db, approvalSecret: SECRET, callers: { tok: { name: "h" } }, sandbox });
+    const res = await app.request("/v1/tools/sandbox_run_blueprint", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer tok", "x-task-id": "sre-1", "idempotency-key": "sre-1:sb" },
+      body: JSON.stringify({ args: { task_prompt: "fix", owned_paths: ["src/**"] } }),
+    });
+    expect(res.status).toBe(504);
+    expect((await res.json()).error.code).toBe("SANDBOX_TIMEOUT");
+    expect(db.db.prepare("SELECT status FROM idem WHERE key='sre-1:sb'").get()).toEqual({ status: "ERROR" });
   });
 });
 
@@ -315,6 +415,57 @@ describe("live external writes never repeat after a crash (M3)", () => {
     expect(sends).toBe(1);
   });
 
+  it("a 5xx from the external system keeps the intent: the retry answers OUTCOME_UNKNOWN; a 4xx releases it (R2-M7)", async () => {
+    let status = 502;
+    let sends = 0;
+    const db = new ProxyDb(":memory:");
+    const app = createProxyApp({
+      domain: "finance",
+      db,
+      vault: new Vault({ DINGTALK_APP_KEY: "k-12345678", DINGTALK_APP_SECRET: "s-12345678" }),
+      approvalSecret: SECRET,
+      callers: { tok: { name: "h" } },
+      dingtalkSender: {
+        async send() {
+          sends++;
+          if (status) throw new (await import("../src/index.js")).ToolError("DINGTALK_SEND_ERROR", "x", status);
+          return { messageId: "m-1" };
+        },
+      },
+    });
+    const call = (key: string) => {
+      const args = { to: "v", text: key };
+      return app.request("/v1/tools/dingtalk_send_message", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json", authorization: "Bearer tok", "x-task-id": "ap-1", "idempotency-key": key, "x-outbox-id": "ob",
+          "x-approval-proof": approvalProof(SECRET, { domain: "finance", taskId: "ap-1", outboxId: "ob", tool: "dingtalk_send_message", args }),
+        },
+        body: JSON.stringify({ args }),
+      });
+    };
+    expect((await call("k5")).status).toBe(502);
+    expect(db.beginExternal("k5", 0).kind).toBe("unknown");
+    status = 400;
+    expect((await call("k4")).status).toBe(400);
+    expect(db.beginExternal("k4", 0).kind).toBe("fresh");
+    expect(sends).toBe(2);
+  });
+
+  it("Gitee: a missing remote head SHA is not reported as a match; fixture merge refuses PRs without a recorded SHA", async () => {
+    const db = new ProxyDb(":memory:");
+    const live = createLiveGiteeAdapter({
+      owner: "o", repo: "r",
+      fetch: (async () => new Response(JSON.stringify({ number: 5, html_url: "u" }), { status: 201 })) as typeof fetch,
+    });
+    const created = await live.createPullRequest({ title: "t", branch: "b", candidateSha: "sha-a", idemKey: "c1", now: 0, token: "t", world: db });
+    expect(created.headShaMatches).toBe(false);
+    const fx = createFixtureGiteeAdapter();
+    await fx.createPullRequest({ title: "t", branch: "b", idemKey: "c2", now: 0, token: "t", world: db });
+    const n = (await fx.listPullRequests({ world: db })).prs.find((p) => !p.candidateSha)!.number;
+    await expect(fx.mergePullRequest({ prNumber: n, candidateSha: "x", idemKey: "m1", now: 0, token: "t", world: db })).rejects.toMatchObject({ code: "HEAD_SHA_MISMATCH" });
+  });
+
   it("DingTalk batchSend 200 with invalid/rate-limited recipients is a failure, not a send", async () => {
     const sender = createLiveDingTalkSender({
       fetch: (async (url: any) =>
@@ -347,10 +498,13 @@ describe("live external writes never repeat after a crash (M3)", () => {
 });
 
 describe("startup config fails closed (B7)", () => {
-  const live = { APPROVAL_SECRET: "a".repeat(32), ADMIN_TOKEN: "b".repeat(32) };
+  const live = { APPROVAL_SECRET: "a".repeat(32), ADMIN_TOKEN: "b".repeat(32), PROXY_HOST_TOKEN: "llht_x".padEnd(40, "h"), INTERNAL_TOKEN: "i".repeat(32) };
   it.each([
     [{ PROXY_DOMAIN: "tech", GITEE_MODE: "live", GITEE_OWNER: "o", GITEE_REPO: "r", ...live }, /GIT_TOKEN/],
     [{ PROXY_DOMAIN: "tech", TECH_SANDBOX_MODE: "docker", ...live }, /SANDBOX_IMAGE/],
+    [{ PROXY_DOMAIN: "tech", TECH_SANDBOX_MODE: "docker", SANDBOX_IMAGE: "i", SANDBOX_REPO_ROOT: "/r", SANDBOX_NETWORK: "n", SANDBOX_LLM_BASE_URL: "http://llm:1/v1", ...live }, /SANDBOX_LLM_ALLOWED_HOSTS/],
+    [{ PROXY_DOMAIN: "finance", FINANCE_DATA_MODE: "live", FINANCE_LEDGER_DIR: "/l", ...live, PROXY_HOST_TOKEN: "dev-host-token-finance" }, /PROXY_HOST_TOKEN/],
+    [{ PROXY_DOMAIN: "finance", FINANCE_DATA_MODE: "live", FINANCE_LEDGER_DIR: "/l", ...live, INTERNAL_TOKEN: "change-me-internal" }, /INTERNAL_TOKEN/],
     [{ PROXY_DOMAIN: "finance", FINANCE_DATA_MODE: "live", ...live }, /FINANCE_LEDGER_DIR/],
     [{ PROXY_DOMAIN: "finance", FINANCE_DINGTALK_MODE: "live", DINGTALK_APP_KEY: "k", ...live }, /DINGTALK_APP_SECRET/],
     [{ PROXY_DOMAIN: "finance", FINANCE_DINGTALK_MODE: "live", DINGTALK_APP_KEY: "k", DINGTALK_APP_SECRET: "s", APPROVAL_SECRET: "dev-approval-secret", ADMIN_TOKEN: "x" }, /APPROVAL_SECRET/],
@@ -390,6 +544,12 @@ describe("CSV/TSV ledger edge cases (M5)", () => {
     expect(l.lookupVendor("ACME")).toMatchObject({ dingtalk_id: "ext_1", contact: "'=HYPERLINK(\"x\")" });
     const empty = createFileFinanceLedger(tmp("ledger-"));
     expect(() => empty.getPurchaseOrder("x")).toThrow(expect.objectContaining({ code: "LEDGER_NOT_FOUND", message: expect.not.stringContaining(tmpdir()) }));
+  });
+  it("signed and formatted amounts parse; keys starting with -/@ are found; only display fields are neutralised (R2-M3)", () => {
+    const l = ledger({ "purchase_orders.csv": 'po_id,vendor,amount_cny\n-PO-1,=cmd(),"-1,280.00"\n@PO-2,ok,-¥500\nPO-3,ok,"+1,280.00"\n' });
+    expect(l.getPurchaseOrder("-PO-1")).toMatchObject({ po_id: "-PO-1", vendor: "'=cmd()", amount_cny: -1280 });
+    expect(l.getPurchaseOrder("@PO-2")!.amount_cny).toBe(-500);
+    expect(l.getPurchaseOrder("PO-3")!.amount_cny).toBe(1280);
   });
   it("refuses a symlinked ledger file", () => {
     const dir = tmp("ledger-");

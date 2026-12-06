@@ -38,12 +38,15 @@ export function resolveProxyEnv(env: Env): ProxyEnvConfig {
     if (on) for (const n of names) if (!env[n]?.trim()) missing.push(n);
   };
   need(giteeLive, "GITEE_OWNER", "GITEE_REPO", "GIT_TOKEN");
-  need(sandboxDocker, "SANDBOX_IMAGE", "SANDBOX_REPO_ROOT", "SANDBOX_WORKTREE_ROOT", "SANDBOX_LLM_BASE_URL");
+  need(sandboxDocker, "SANDBOX_IMAGE", "SANDBOX_REPO_ROOT", "SANDBOX_NETWORK", "SANDBOX_LLM_BASE_URL", "SANDBOX_LLM_ALLOWED_HOSTS");
   need(ledgerLive, "FINANCE_LEDGER_DIR");
   need(dingtalkLive, "DINGTALK_APP_KEY", "DINGTALK_APP_SECRET");
   const anyLive = giteeLive || sandboxDocker || ledgerLive || dingtalkLive;
   if (anyLive) {
     for (const n of ["APPROVAL_SECRET", "ADMIN_TOKEN"]) if (isPlaceholderSecret(env[n])) missing.push(`${n} (dev/placeholder value)`);
+    if (isPlaceholderSecret(env.PROXY_HOST_TOKEN) && isPlaceholderSecret(env.HOST_TOKEN_MASTER_SECRET))
+      missing.push("PROXY_HOST_TOKEN or HOST_TOKEN_MASTER_SECRET (dev/placeholder value)");
+    if (domain === "finance" && isPlaceholderSecret(env.INTERNAL_TOKEN)) missing.push("INTERNAL_TOKEN (dev/placeholder value)");
   }
   if (missing.length) throw new Error(`refusing to start tool-proxy:${domain}: live mode is missing ${missing.join(", ")}`);
 

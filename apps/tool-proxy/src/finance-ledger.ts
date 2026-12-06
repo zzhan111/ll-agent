@@ -100,7 +100,7 @@ const MAX_LEDGER_BYTES = 10 * 1024 * 1024;
 
 /** `"1,280.00"`, `¥3,600`, `￥1280` -> number; anything else is a data error, never a silent 0. */
 export function parseAmount(raw: string, poId: string): number {
-  const cleaned = raw.replace(/[\s,¥￥]/g, "").replace(/^(CNY|RMB)/i, "").replace(/元$/, "");
+  const cleaned = raw.replace(/[\s,¥￥]/g, "").replace(/^([+-]?)(?:CNY|RMB)/i, "$1").replace(/^([+-]?)[¥￥]/, "$1").replace(/元$/, "");
   const n = cleaned === "" ? NaN : Number(cleaned);
   if (!Number.isFinite(n)) throw new ToolError("LEDGER_INVALID_DATA", `purchase order ${poId} has an unparseable amount`, 500);
   return n;
@@ -118,9 +118,7 @@ export function createFileFinanceLedger(dir: string): FinanceLedger {
       const st = lstatSync(file);
       if (!st.isFile()) throw new ToolError("LEDGER_UNSAFE_FILE", `${basename(file)} is not a regular file`, 503);
       if (st.size > MAX_LEDGER_BYTES) throw new ToolError("LEDGER_TOO_LARGE", `${basename(file)} exceeds ${MAX_LEDGER_BYTES} bytes`, 503);
-      return csvRecords(readFileSync(file, "utf8"), ext === ".tsv" ? "\t" : undefined).map((r) =>
-        Object.fromEntries(Object.entries(r).map(([k, v]) => [k, neutralizeFormula(v)])),
-      );
+      return csvRecords(readFileSync(file, "utf8"), ext === ".tsv" ? "\t" : undefined);
     }
     throw new ToolError("LEDGER_NOT_FOUND", `ledger file ${name}.csv/.tsv not found`, 503);
   }
@@ -136,12 +134,12 @@ export function createFileFinanceLedger(dir: string): FinanceLedger {
       const policy = pick(r, ["freight_policy", "shipping_policy", "运费约定"]);
       return {
         po_id: poId,
-        vendor: pick(r, ["vendor", "供应商"]),
-        item: pick(r, ["item", "品名", "商品"]),
+        vendor: neutralizeFormula(pick(r, ["vendor", "供应商"])),
+        item: neutralizeFormula(pick(r, ["item", "品名", "商品"])),
         amount_cny: parseAmount(pick(r, ["amount_cny", "金额", "采购金额", "amount"]), poId),
-        status: pick(r, ["status", "状态"]) || "待核销",
-        requester: pick(r, ["requester", "申请人", "经办人"]) || "财务部",
-        ...(policy ? { freight_policy: policy } : {}),
+        status: neutralizeFormula(pick(r, ["status", "状态"]) || "待核销"),
+        requester: neutralizeFormula(pick(r, ["requester", "申请人", "经办人"]) || "财务部"),
+        ...(policy ? { freight_policy: neutralizeFormula(policy) } : {}),
       };
     },
 
@@ -153,8 +151,8 @@ export function createFileFinanceLedger(dir: string): FinanceLedger {
       return {
         name,
         dingtalk_id: pick(r, ["dingtalk_id", "钉钉ID", "dingtalk"]),
-        contact,
-        ...(phone ? { phone } : {}),
+        contact: neutralizeFormula(contact),
+        ...(phone ? { phone: neutralizeFormula(phone) } : {}),
       };
     },
   };

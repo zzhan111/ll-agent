@@ -58,7 +58,8 @@ async function externalOnce<T>(c: HandlerCtx, fromEffect: (payload: any, id: num
   try {
     return await call();
   } catch (e) {
-    if (e instanceof ToolError) c.world.abandonExternal(key); // definitive refusal: nothing was written outside
+    // Only a definitive 4xx refusal proves nothing was written outside; a 5xx/timeout keeps the intent (OUTCOME_UNKNOWN).
+    if (e instanceof ToolError && e.status >= 400 && e.status < 500) c.world.abandonExternal(key);
     throw e;
   }
 }

@@ -70,7 +70,7 @@ export function createFixtureGiteeAdapter(): GiteeAdapter {
         .world()
         .some((e: any) => e.system === "git" && e.kind === "merge" && Number(e.payload.prNumber) === Number(prNumber) && e.idem_key !== idemKey);
       if (merged) throw new ToolError("PR_NOT_OPEN", `PR #${prNumber} is already merged`, 409);
-      if (pr.payload.candidateSha && pr.payload.candidateSha !== candidateSha) {
+      if (!pr.payload.candidateSha || pr.payload.candidateSha !== candidateSha) {
         throw new ToolError(
           "HEAD_SHA_MISMATCH",
           `PR #${prNumber} head sha ${pr.payload.candidateSha} != approved ${candidateSha}`,
@@ -138,7 +138,7 @@ export function createLiveGiteeAdapter(opts: {
       const url = String(data.html_url ?? `https://gitee.com/${opts.owner}/${opts.repo}/pulls/${number}`);
       // Report the remote head as is; never paper over it with the approved SHA (the merge gate compares them).
       const headSha = typeof data.head?.sha === "string" ? data.head.sha : undefined;
-      const headShaMatches = !candidateSha || !headSha || headSha === candidateSha;
+      const headShaMatches = !candidateSha || (!!headSha && headSha === candidateSha);
       const result = { number, url, ...(candidateSha ? { candidateSha } : {}), ...(headSha ? { headSha } : {}), headShaMatches };
       world.record(idemKey, "git", "pull_request", { title, branch, ...result }, now);
       return result;

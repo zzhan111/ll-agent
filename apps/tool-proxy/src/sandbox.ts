@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
-import { execFile } from "node:child_process";
-import { existsSync, lstatSync, readFileSync, realpathSync, rmSync } from "node:fs";
-import { dirname, join, resolve, sep } from "node:path";
+import { spawn } from "node:child_process";
+import { existsSync, lstatSync, mkdirSync, rmSync } from "node:fs";
+import { isIP } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { ToolError } from "./vault.js";
 import type { ProxyDb } from "./world.js";
 
@@ -21,8 +23,14 @@ export const PROTECTED_PATH_PATTERNS = [
   "**/docker-compose*.yaml",
   "**/.env",
   "**/.env.*",
+  "**/compose*.yml",
+  "**/compose*.yaml",
+  "**/.gitignore",
+  "**/.dockerignore",
   "docs/invariants.json",
+  "docs/services.json",
   ".dependency-cruiser.cjs",
+  "scripts/cockpit/**",
 ];
 
 const FORBIDDEN_SANDBOX_ENV_RE =
@@ -95,6 +103,7 @@ export function assertOwnedPaths(changedFiles: string[], ownedPaths: string[]): 
 /**
  * The sandbox may only talk to a pure inference endpoint: an http(s) base URL whose path ends in `/v1`,
  * with no percent-encoding, query, credentials, control-plane path segments or control-plane hosts.
+ * With `allowedHosts` (required in docker mode) the host must be listed exactly; link-local/metadata IPs are always refused.
  */
 export function assertInferenceOnlyUrl(rawUrl: string, allowedHosts?: string[]): string {
   let u: URL;
@@ -119,13 +128,22 @@ export function assertInferenceOnlyUrl(rawUrl: string, allowedHosts?: string[]):
   if (segs[segs.length - 1]?.toLowerCase() !== "v1") {
     throw new ToolError("UNSAFE_LLM_PROXY_URL", `LLM proxy URL must be an inference base ending in /v1: ${u.pathname}`, 400);
   }
-  if (CONTROL_PLANE_HOSTS.has(u.hostname.toLowerCase())) {
+  // `gateway.` and `gateway` are the same name; compare without trailing dots and without network suffixes.
+  const hostname = u.hostname.toLowerCase().replace(/\.+$/, "");
+  if (CONTROL_PLANE_HOSTS.has(hostname) || CONTROL_PLANE_HOSTS.has(hostname.split(".")[0]!)) {
     throw new ToolError("UNSAFE_LLM_PROXY_URL", `sandbox may not reach control-plane host: ${u.hostname}`, 400);
   }
-  if (allowedHosts?.length && !allowedHosts.includes(u.host)) {
-    throw new ToolError("UNSAFE_LLM_PROXY_URL", `LLM proxy host not in allowlist: ${u.host}`, 400);
+  const host = u.port ? `${hostname}:${u.port}` : hostname;
+  if (allowedHosts?.length) {
+    if (!allowedHosts.map((h) => h.toLowerCase()).includes(host)) {
+      throw new ToolError("UNSAFE_LLM_PROXY_URL", `LLM proxy host not in allowlist: ${u.host}`, 400);
+    }
   }
-  return `${u.origin}/${segs.join("/")}`;
+  const ip = hostname.replace(/^\[|\]$/g, "");
+  if (isIP(ip) && (/^169\.254\./.test(ip) || /^fe80:/i.test(ip) || ip === "0.0.0.0" || ip === "::")) {
+    throw new ToolError("UNSAFE_LLM_PROXY_URL", `link-local / metadata address refused: ${u.host}`, 400);
+  }
+  return `${u.protocol}//${host}/${segs.join("/")}`;
 }
 
 export function assertZeroSecretSandboxEnv(env: Record<string, string>): void {
@@ -160,6 +178,8 @@ export interface SandboxRunInput extends SandboxBlueprintInput {
 export interface SandboxDriverResult {
   containerId: string;
   candidateSha: string;
+  /** Commit the sandbox started from (host-resolved). */
+  baseSha?: string;
   changedFiles: string[];
   diffSummary: string;
   checksSummary: string;
@@ -167,9 +187,14 @@ export interface SandboxDriverResult {
 }
 
 export interface SandboxDriver {
+  /** Starts the job and collects its result. The container is kept until `cleanup` (so a crash can re-attach). */
   run(input: SandboxRunInput): Promise<SandboxDriverResult>;
   /** Collect the result of a container a previous (crashed) attempt started; null when it no longer exists. */
   reattach?(containerId: string, input: SandboxRunInput): Promise<SandboxDriverResult | null>;
+  /** Make an accepted result durable (e.g. a git ref). Called only after the fuse and fence passed. */
+  publish?(result: SandboxDriverResult): Promise<void>;
+  /** Remove everything the job left behind. Called after the job's final state is persisted. */
+  cleanup?(containerId: string): Promise<void>;
 }
 
 export interface SandboxBlueprintResult extends SandboxDriverResult {
@@ -194,42 +219,138 @@ export function createFixtureSandboxDriver(): SandboxDriver {
   };
 }
 
-// ------------------------------------------------------------------ docker driver
+// ------------------------------------------------------------------ host commands
 
 export interface ExecResult {
   code: number;
   stdout: string;
   stderr: string;
+  /** Raw stdout, for binary output (tar archives). */
+  raw: Buffer;
+  timedOut?: boolean;
 }
-export type ExecFn = (cmd: string, args: string[], opts?: { cwd?: string; timeoutMs?: number }) => Promise<ExecResult>;
+export interface ExecOptions {
+  cwd?: string;
+  timeoutMs?: number;
+  input?: Buffer;
+  env?: Record<string, string>;
+  maxBytes?: number;
+}
+export type ExecFn = (cmd: string, args: string[], opts?: ExecOptions) => Promise<ExecResult>;
 
 /** Child processes get a minimal environment: the proxy's secrets never reach docker or git. */
 export function minimalExecEnv(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const k of ["PATH", "HOME", "DOCKER_HOST", "DOCKER_CONFIG", "DOCKER_CONTEXT", "LANG"]) if (env[k]) out[k] = env[k]!;
+  for (const k of ["PATH", "Path", "SystemRoot", "HOME", "USERPROFILE", "TMPDIR", "TEMP", "DOCKER_HOST", "DOCKER_CONFIG", "DOCKER_CONTEXT", "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY", "LANG"])
+    if (env[k]) out[k] = env[k]!;
   return out;
 }
 
+/**
+ * Runs a command; never rejects for a non-zero exit, a timeout (code 124, `timedOut`) or oversized output.
+ * Only a missing binary or a spawn failure rejects, as a ToolError, so callers always get a clean HTTP error.
+ */
 export const defaultExec: ExecFn = (cmd, args, opts = {}) =>
   new Promise((resolvePromise, reject) => {
-    execFile(
-      cmd,
-      args,
-      { cwd: opts.cwd, timeout: opts.timeoutMs ?? 60_000, maxBuffer: 16 * 1024 * 1024, env: minimalExecEnv(), encoding: "utf8" },
-      (err, stdout, stderr) => {
-        if (err && typeof (err as any).code !== "number") return reject(err);
-        resolvePromise({ code: err ? Number((err as any).code) : 0, stdout: String(stdout), stderr: String(stderr) });
-      },
-    );
+    const maxBytes = opts.maxBytes ?? 64 * 1024 * 1024;
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(cmd, args, { cwd: opts.cwd, env: { ...minimalExecEnv(), ...opts.env }, windowsHide: true });
+    } catch (e) {
+      return reject(new ToolError("SANDBOX_HOST_ERROR", `cannot run ${cmd}: ${(e as Error).message}`, 502));
+    }
+    const out: Buffer[] = [];
+    const err: Buffer[] = [];
+    let outBytes = 0;
+    let timedOut = false;
+    let overflow = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill("SIGKILL");
+    }, opts.timeoutMs ?? 60_000);
+    child.stdout!.on("data", (d: Buffer) => {
+      outBytes += d.length;
+      if (outBytes > maxBytes) {
+        overflow = true;
+        child.kill("SIGKILL");
+      } else out.push(d);
+    });
+    child.stderr!.on("data", (d: Buffer) => {
+      if (err.reduce((n, b) => n + b.length, 0) < 64 * 1024) err.push(d);
+    });
+    child.on("error", (e: NodeJS.ErrnoException) => {
+      clearTimeout(timer);
+      reject(
+        new ToolError(
+          e.code === "ENOENT" ? "SANDBOX_TOOL_MISSING" : "SANDBOX_HOST_ERROR",
+          e.code === "ENOENT" ? `${cmd} is not installed on the proxy host` : `${cmd}: ${e.message}`,
+          502,
+        ),
+      );
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      if (overflow) return reject(new ToolError("SANDBOX_OUTPUT_TOO_LARGE", `${cmd} ${args[0]} produced more than ${maxBytes} bytes`, 502));
+      const raw = Buffer.concat(out);
+      resolvePromise({ code: timedOut ? 124 : (code ?? 128), stdout: raw.toString("utf8"), stderr: Buffer.concat(err).toString("utf8"), raw, timedOut });
+    });
+    child.stdin!.on("error", () => {});
+    child.stdin!.end(opts.input ?? undefined);
   });
+
+/**
+ * A git revision the sandbox may start from: no option-looking or control characters, and it is resolved
+ * to a commit SHA by the host before anything else sees it.
+ */
+export function assertSafeBaseRef(ref: string): string {
+  if (!ref || ref.length > 200 || ref.startsWith("-") || /[\x00-\x20\x7f\\]|\.\.|@\{|:/.test(ref)) {
+    throw new ToolError("BAD_ARGS", `unsafe base_ref: ${JSON.stringify(ref)}`, 400);
+  }
+  return ref;
+}
+
+/** Rewrites every tar header's owner to uid:gid (git archive writes root), so a non-root sandbox can edit the files. */
+export function chownTar(tar: Buffer, uid: number, gid: number): Buffer {
+  const out = Buffer.from(tar);
+  const oct = (n: number, len: number) => n.toString(8).padStart(len - 1, "0") + "\0";
+  for (let off = 0; off + 512 <= out.length; ) {
+    const header = out.subarray(off, off + 512);
+    if (header.every((b) => b === 0)) break;
+    const size = parseInt(header.subarray(124, 136).toString("ascii").replace(/\0.*$/, "").trim() || "0", 8);
+    header.write(oct(uid, 8), 108, "ascii");
+    header.write(oct(gid, 8), 116, "ascii");
+    header.fill(0, 265, 329); // uname/gname: numeric ids only
+    header.fill(0x20, 148, 156);
+    let sum = 0;
+    for (const b of header) sum += b;
+    header.write(sum.toString(8).padStart(6, "0") + "\0 ", 148, "ascii");
+    off += 512 + Math.ceil(size / 512) * 512;
+  }
+  return out;
+}
+
+/** Tar archive holding just the `./` directory entry, so the workspace root itself gets the sandbox owner. */
+function rootDirEntry(uid: number, gid: number): Buffer {
+  const h = Buffer.alloc(512);
+  h.write("./", 0, "ascii");
+  h.write("0000755\0", 100, "ascii");
+  h.write("00000000000\0", 124, "ascii");
+  h.write(Math.floor(Date.now() / 1000).toString(8).padStart(11, "0") + "\0", 136, "ascii");
+  h.write("5", 156, "ascii");
+  h.write("ustar\0" + "00", 257, "ascii");
+  return chownTar(h, uid, gid);
+}
+
+// ------------------------------------------------------------------ docker driver
 
 export interface DockerSandboxOptions {
   image: string;
-  /** Host git checkout the sandbox branches from. Never mounted into a container. */
+  /** Git checkout the sandbox branches from. Read by host-side git only; never mounted into a container. */
   repoRoot: string;
-  /** Directory for per-job isolated git worktrees (one per container). */
-  worktreeRoot: string;
+  /** Scratch space for copying results out of containers. Default: <tmpdir>/ll-sandbox. */
+  scratchDir?: string;
   network?: string;
+  /** Numeric uid:gid the sandbox runs as; workspace files are owned by it. */
   user?: string;
   memory?: string;
   cpus?: string;
@@ -250,97 +371,118 @@ function parseContainerReport(stdout: string): Record<string, unknown> {
   throw new ToolError("SANDBOX_BAD_OUTPUT", "sandbox did not end its output with a JSON report line", 502);
 }
 
+/** Integer in [1, MAX_LOCAL_CHECK_ROUNDS]; above is the fuse (429), anything else is bad output. */
+export function checkedRounds(raw: unknown): number {
+  const n = Number(raw ?? 1);
+  if (!Number.isInteger(n) || n < 1) throw new ToolError("SANDBOX_BAD_OUTPUT", `invalid rounds reported: ${JSON.stringify(raw)}`, 502);
+  if (n > MAX_LOCAL_CHECK_ROUNDS) throw new ToolError("CHECK_FUSE_TRIPPED", `local checks exceeded ${MAX_LOCAL_CHECK_ROUNDS} rounds`, 429);
+  return n;
+}
+
 /**
- * Each job gets its own detached `git worktree`; only that worktree is mounted (rw) into the container.
- * After the container exits the host — not the container — decides what changed (`git status` on the
- * worktree, with the git dir passed explicitly so a rewritten `.git` file cannot redirect it), refuses
- * symlinks and anything outside owned_paths, then commits the result. The container's own claims about
- * changed files or SHAs are ignored. Failed jobs discard the worktree; the main checkout is never touched.
+ * Host-path-free design (works the same against Linux dockerd and Docker Desktop on Windows/macOS, and when
+ * the proxy itself runs in a container talking to the host daemon): the base commit is resolved and exported
+ * with `git archive` on the proxy side and streamed into the container's private anonymous volume with
+ * `docker cp`; nothing on the host is bind-mounted. After the container exits its /workspace is copied out
+ * to a fresh scratch directory, and the host — not the container — computes the change set with git against
+ * the base commit (temporary index, explicit git dir, no hooks/excludes/pathspec magic), refuses symlinks,
+ * special files and anything outside owned_paths, and writes the candidate commit. The container's claims
+ * about files or SHAs are never used. The container is kept until `cleanup`, so a crashed proxy re-attaches.
  */
 export function createDockerSandboxDriver(opts: DockerSandboxOptions): SandboxDriver {
   const exec = opts.exec ?? defaultExec;
-  const timeoutMs = opts.timeoutMs ?? 300_000;
-  const repoRoot = resolve(opts.repoRoot);
-  const worktreeRoot = resolve(opts.worktreeRoot);
-  const wtDir = (id: string) => join(worktreeRoot, id);
+  const timeoutMs = opts.timeoutMs ?? 600_000;
+  const scratch = opts.scratchDir ?? join(tmpdir(), "ll-sandbox");
+  const user = opts.user ?? "1000:1000";
+  const [uid, gid] = user.split(":").map(Number) as [number, number];
+  if (!/^\d+:\d+$/.test(user) || uid === 0) throw new Error(`sandbox user must be a numeric non-root uid:gid, got ${user}`);
+  const outDir = (id: string) => join(scratch, id);
+  const indexFile = (id: string) => join(scratch, `${id}.index`);
 
-  const must = async (cmd: string, args: string[], o?: { cwd?: string; timeoutMs?: number }) => {
+  const must = async (cmd: string, args: string[], o: ExecOptions = {}) => {
     const r = await exec(cmd, args, o);
-    if (r.code !== 0) throw new ToolError("SANDBOX_HOST_ERROR", `${cmd} ${args[0]} failed (${r.code}): ${r.stderr.slice(0, 200)}`, 502);
-    return r.stdout;
+    if (r.timedOut) throw new ToolError("SANDBOX_TIMEOUT", `${cmd} ${args[0]} timed out`, 504);
+    if (r.code !== 0) throw new ToolError("SANDBOX_HOST_ERROR", `${cmd} ${args[0]} failed (${r.code}): ${r.stderr.slice(0, 300)}`, 502);
+    return r;
   };
+  /** Host-side git: fixed repo, no hooks, no user excludes, literal paths, never trusts repo ownership checks. */
+  const git = (args: string[], o: ExecOptions = {}) =>
+    must(
+      "git",
+      [
+        "-c", "safe.directory=*", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+        "-c", "core.excludesFile=/dev/null", "-c", "core.autocrlf=false", "-c", "core.symlinks=true",
+        "--literal-pathspecs", "-C", opts.repoRoot, ...args,
+      ],
+      o,
+    );
 
-  async function adminDirOf(id: string): Promise<string> {
-    const common = (await must("git", ["-C", repoRoot, "rev-parse", "--path-format=absolute", "--git-common-dir"])).trim();
-    return join(common, "worktrees", id);
-  }
-
-  async function discard(id: string) {
-    await exec("docker", ["rm", "-f", id]).catch(() => null);
-    await exec("git", ["-C", repoRoot, "worktree", "remove", "--force", wtDir(id)]).catch(() => null);
-    rmSync(wtDir(id), { recursive: true, force: true });
-    await exec("git", ["-C", repoRoot, "worktree", "prune"]).catch(() => null);
+  async function cleanup(id: string) {
+    await exec("docker", ["rm", "-f", "-v", id]).catch(() => null);
+    rmSync(outDir(id), { recursive: true, force: true });
+    rmSync(indexFile(id), { force: true });
   }
 
   async function collect(id: string, input: SandboxRunInput): Promise<SandboxDriverResult> {
-    const wt = wtDir(id);
+    const inspect = await must("docker", ["inspect", "-f", '{{index .Config.Labels "ll.base"}}', id]);
+    const baseSha = inspect.stdout.trim();
+    if (!/^[0-9a-f]{40,64}$/.test(baseSha)) throw new ToolError("SANDBOX_HOST_ERROR", "sandbox container has no base commit label", 502);
+
     const waited = await exec("docker", ["wait", id], { timeoutMs });
-    if (waited.code !== 0) {
+    if (waited.timedOut || waited.code !== 0) {
       await exec("docker", ["kill", id]).catch(() => null);
-      throw new ToolError("SANDBOX_TIMEOUT", `sandbox container ${id} did not finish`, 504);
+      throw new ToolError("SANDBOX_TIMEOUT", `sandbox container ${id} did not finish in ${timeoutMs}ms`, 504);
     }
     const exitCode = Number(waited.stdout.trim());
-    const logs = await must("docker", ["logs", id]);
+    const logs = await must("docker", ["logs", id], { maxBytes: 16 * 1024 * 1024 });
     if (exitCode !== 0) throw new ToolError("SANDBOX_FAILED", `sandbox exited with code ${exitCode}`, 502);
-    const report = parseContainerReport(logs);
+    const report = parseContainerReport(logs.stdout);
+    const rounds = checkedRounds(report.rounds);
 
-    // The worktree's `.git` must still be the gitfile git wrote; host git never reads it anyway.
-    const adminDir = await adminDirOf(id);
-    const gitFile = join(wt, ".git");
-    const st = existsSync(gitFile) ? lstatSync(gitFile) : null;
-    if (!st?.isFile() || readFileSync(gitFile, "utf8").trim() !== `gitdir: ${adminDir}`) {
-      throw new ToolError("OWNED_PATHS_VIOLATION", "sandbox tampered with the worktree .git file", 403);
-    }
-    const git = (...a: string[]) =>
-      must("git", ["--git-dir", adminDir, "--work-tree", wt, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", ...a], { cwd: wt });
+    const out = outDir(id);
+    rmSync(out, { recursive: true, force: true });
+    mkdirSync(out, { recursive: true });
+    await must("docker", ["cp", `${id}:/workspace/.`, out], { timeoutMs: 120_000 });
 
-    const status = await git("status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames", "--ignored=no");
-    const changedFiles = status.split("\0").filter(Boolean).map((e) => e.slice(3));
+    const env = { GIT_INDEX_FILE: indexFile(id) };
+    const wt = ["--work-tree", out];
+    await git(["read-tree", baseSha], { env });
+    await git([...wt, "add", "-A"], { env, timeoutMs: 120_000 });
+    const diff = await git(["diff-index", "--cached", "--name-only", "-z", "--no-renames", baseSha], { env });
+    const changedFiles = diff.stdout.split("\0").filter(Boolean);
     assertOwnedPaths(changedFiles, input.ownedPaths);
-    const realRoot = realpathSync(wt);
     for (const f of changedFiles) {
-      const full = join(wt, f);
-      if (!existsSync(dirname(full))) continue; // deleted together with its directory
-      const parent = realpathSync(dirname(full));
-      if (parent !== realRoot && !parent.startsWith(realRoot + sep)) {
-        throw new ToolError("OWNED_PATHS_VIOLATION", `path escapes the worktree: ${f}`, 403);
+      const parts = f.split("/");
+      for (let i = 1; i <= parts.length; i++) {
+        let st: ReturnType<typeof lstatSync> | null = null;
+        try {
+          st = lstatSync(join(out, ...parts.slice(0, i)));
+        } catch {
+          break; // deleted
+        }
+        const last = i === parts.length;
+        if (st.isSymbolicLink() || (last ? !st.isFile() : !st.isDirectory())) {
+          throw new ToolError("OWNED_PATHS_VIOLATION", `only regular files may change (symlink or special file): ${f}`, 403);
+        }
       }
-      let lst: ReturnType<typeof lstatSync> | null = null;
-      try {
-        lst = lstatSync(full);
-      } catch {
-        lst = null; // deletion
-      }
-      if (lst && !lst.isFile()) throw new ToolError("OWNED_PATHS_VIOLATION", `only regular files may change (symlink or special file): ${f}`, 403);
     }
 
-    let candidateSha = (await git("rev-parse", "HEAD")).trim();
+    let candidateSha = baseSha;
     let diffSummary = "no changes";
     if (changedFiles.length) {
-      await git("add", "-A", "--", ...changedFiles);
-      await git("-c", "user.name=ll-sandbox", "-c", "user.email=sandbox@ll-agent.invalid", "commit", "-q", "--no-verify", "-m", `sandbox ${input.taskId} (${id})`);
-      candidateSha = (await git("rev-parse", "HEAD")).trim();
-      diffSummary = (await git("diff", "--shortstat", "HEAD~1", "HEAD")).trim();
-      await must("git", ["-C", repoRoot, "update-ref", `refs/ll-sandbox/${id}`, candidateSha]);
+      const tree = (await git(["write-tree"], { env })).stdout.trim();
+      const ident = { GIT_AUTHOR_NAME: "ll-sandbox", GIT_AUTHOR_EMAIL: "sandbox@ll-agent.invalid", GIT_COMMITTER_NAME: "ll-sandbox", GIT_COMMITTER_EMAIL: "sandbox@ll-agent.invalid" };
+      candidateSha = (await git(["commit-tree", tree, "-p", baseSha, "-m", `sandbox ${input.taskId} (${id})`], { env: ident })).stdout.trim();
+      diffSummary = (await git(["diff", "--shortstat", baseSha, candidateSha])).stdout.trim();
     }
-    await discard(id);
     return {
       containerId: id,
       candidateSha,
+      baseSha,
       changedFiles,
       diffSummary,
-      checksSummary: String(report.checksSummary ?? "unknown"),
-      rounds: Number(report.rounds ?? 1),
+      checksSummary: String(report.checksSummary ?? "unknown").slice(0, 2000),
+      rounds,
     };
   }
 
@@ -348,56 +490,62 @@ export function createDockerSandboxDriver(opts: DockerSandboxOptions): SandboxDr
     async run(input) {
       const id = input.containerId;
       assertZeroSecretSandboxEnv(input.env);
-      await discard(id); // leftovers of an earlier launch with the same key
-      await must("git", ["-C", repoRoot, "worktree", "add", "--detach", wtDir(id), input.baseRef ?? "HEAD"]);
-      try {
-        const envArgs = Object.entries(input.env).flatMap(([k, v]) => ["-e", `${k}=${v}`]);
-        await must("docker", [
-          "run", "-d", "--name", id,
-          "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
-          "--user", opts.user ?? "1000:1000",
-          "--memory", opts.memory ?? "2g", "--cpus", opts.cpus ?? "2", "--pids-limit", String(opts.pidsLimit ?? 256),
-          "--tmpfs", "/tmp:rw,noexec,nosuid,size=256m",
-          "--network", opts.network ?? "none",
-          ...envArgs,
-          "-v", `${wtDir(id)}:/workspace:rw`,
-          opts.image,
-          input.taskPrompt,
-        ]);
-        return await collect(id, input);
-      } catch (e) {
-        await discard(id);
-        throw e;
-      }
+      const ref = assertSafeBaseRef(input.baseRef ?? "HEAD");
+      const baseSha = (await git(["rev-parse", "--verify", "--quiet", "--end-of-options", `${ref}^{commit}`])).stdout.trim();
+      await cleanup(id); // leftovers of an earlier launch with the same key
+      mkdirSync(scratch, { recursive: true });
+      const archive = await git(["archive", "--format=tar", baseSha], { maxBytes: 512 * 1024 * 1024, timeoutMs: 120_000 });
+      const tar = Buffer.concat([rootDirEntry(uid, gid), chownTar(archive.raw, uid, gid)]);
+      const env = { ...input.env, ...(input.checks?.length ? { LL_CHECKS: input.checks.join(",") } : {}), HOME: "/tmp" };
+      assertZeroSecretSandboxEnv(env);
+      await must("docker", [
+        "create", "--name", id,
+        "--label", "ll.sandbox=1", "--label", `ll.base=${baseSha}`,
+        "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+        "--user", user,
+        "--memory", opts.memory ?? "2g", "--cpus", opts.cpus ?? "2", "--pids-limit", String(opts.pidsLimit ?? 256),
+        "--tmpfs", "/tmp:rw,noexec,nosuid,size=256m",
+        "--network", opts.network ?? "none",
+        "--mount", "type=volume,dst=/workspace",
+        "--workdir", "/workspace",
+        ...Object.entries(env).flatMap(([k, v]) => ["-e", `${k}=${v}`]),
+        opts.image,
+        input.taskPrompt,
+      ]);
+      await must("docker", ["cp", "-a", "-", `${id}:/workspace`], { input: tar, timeoutMs: 120_000 });
+      await must("docker", ["start", id]);
+      return collect(id, input);
     },
     async reattach(containerId, input) {
       const inspect = await exec("docker", ["inspect", "-f", "{{.State.Status}}", containerId]);
-      if (inspect.code !== 0 || !existsSync(wtDir(containerId))) {
-        await discard(containerId);
+      if (inspect.code !== 0) {
+        await cleanup(containerId);
         return null;
       }
-      try {
-        return await collect(containerId, input);
-      } catch (e) {
-        await discard(containerId);
-        throw e;
+      if (inspect.stdout.trim() === "created") await must("docker", ["start", containerId]);
+      return collect(containerId, input);
+    },
+    async publish(result) {
+      if (result.candidateSha && result.candidateSha !== result.baseSha) {
+        await git(["update-ref", `refs/ll-sandbox/${result.containerId}`, result.candidateSha]);
       }
     },
+    cleanup,
   };
 }
 
 // ------------------------------------------------------------------ runner
 
-function toolErrorOf(e: unknown): { code: string; message: string; status: number } {
-  return e instanceof ToolError
-    ? { code: e.code, message: e.message, status: e.status }
-    : { code: "SANDBOX_ERROR", message: String((e as Error)?.message ?? e), status: 502 };
+function toolErrorOf(e: unknown): ToolError {
+  return e instanceof ToolError ? e : new ToolError("SANDBOX_ERROR", String((e as Error)?.message ?? e).slice(0, 300), 502);
 }
+const errJson = (e: ToolError) => ({ code: e.code, message: e.message, status: e.status });
 
 export class SandboxRunner {
   private readonly llmProxyUrl: string;
   private readonly driver: SandboxDriver;
   private readonly clock: () => number;
+  private readonly log: (m: string) => void;
   private readonly inflight = new Map<string, Promise<SandboxBlueprintResult>>();
 
   constructor(
@@ -407,29 +555,40 @@ export class SandboxRunner {
       llmAllowedHosts?: string[];
       driver?: SandboxDriver;
       clock?: () => number;
+      log?: (m: string) => void;
     },
   ) {
     this.llmProxyUrl = assertInferenceOnlyUrl(opts.llmProxyUrl ?? "http://127.0.0.1:8080/v1", opts.llmAllowedHosts);
     this.driver = opts.driver ?? createFixtureSandboxDriver();
     this.clock = opts.clock ?? Date.now;
+    this.log = opts.log ?? ((m) => console.error(m));
+  }
+
+  private async cleanup(containerId: string | null | undefined) {
+    if (!containerId || !this.driver.cleanup) return;
+    await this.driver.cleanup(containerId).catch((e) => this.log(`[sandbox] cleanup of ${containerId} failed: ${(e as Error).message}`));
   }
 
   /**
    * At most one container per idempotency key: DONE replays, FAILED replays its error, RUNNING joins the
    * in-process attempt or re-attaches to the container a crashed process left behind (its id was stored
-   * before launch). Only when that container is gone is it relaunched, and launch_count says so.
+   * before launch). Only when that container is gone is it relaunched, and launch_count says so. The
+   * container is removed only after the job's final state is persisted.
    */
   async runBlueprint(input: SandboxBlueprintInput): Promise<SandboxBlueprintResult> {
     assertOwnedPaths([], input.ownedPaths);
+    if (input.baseRef !== undefined) assertSafeBaseRef(input.baseRef);
     const db = this.opts.db;
     const pending = this.inflight.get(input.idemKey);
     if (pending) return { ...(await pending), reattached: true };
     const existing = db.getSandboxJob(input.idemKey);
     if (existing?.status === "DONE" && existing.result_json) {
+      await this.cleanup(existing.container_id); // a crash may have hit between DONE and cleanup
       const cached = JSON.parse(existing.result_json) as SandboxDriverResult;
       return { ...cached, reattached: true, launchCount: existing.launch_count };
     }
     if (existing?.status === "FAILED") {
+      await this.cleanup(existing.container_id);
       const err = existing.result_json ? JSON.parse(existing.result_json) : {};
       throw new ToolError(err.code ?? "SANDBOX_FAILED", err.message ?? "sandbox job failed", err.status ?? 502);
     }
@@ -442,8 +601,8 @@ export class SandboxRunner {
     if (!recovering) db.insertSandboxJob({ idemKey: input.idemKey, taskId: input.taskId, containerId, startedAt: this.clock() });
 
     const work = (async (): Promise<SandboxBlueprintResult> => {
+      let res: SandboxDriverResult | null = null;
       try {
-        let res: SandboxDriverResult | null = null;
         if (recovering && this.driver.reattach) res = await this.driver.reattach(containerId, runInput);
         const reattached = !!res;
         if (!res) {
@@ -451,12 +610,14 @@ export class SandboxRunner {
           res = await this.driver.run(runInput);
         }
         const checks = { summary: res.checksSummary, rounds: res.rounds };
-        if (!(res.rounds <= MAX_LOCAL_CHECK_ROUNDS)) {
-          const err = new ToolError("CHECK_FUSE_TRIPPED", `local checks exceeded ${MAX_LOCAL_CHECK_ROUNDS} rounds`, 429);
-          db.finishSandboxJob(input.idemKey, { status: "FAILED", containerId: res.containerId, changedFiles: res.changedFiles, checks, result: toolErrorOf(err), finishedAt: this.clock() });
-          throw err;
+        try {
+          checkedRounds(res.rounds);
+        } catch (e) {
+          db.finishSandboxJob(input.idemKey, { status: "FAILED", containerId: res.containerId, changedFiles: res.changedFiles, checks, result: errJson(toolErrorOf(e)), finishedAt: this.clock() });
+          throw e;
         }
         assertOwnedPaths(res.changedFiles, input.ownedPaths);
+        await this.driver.publish?.(res);
         db.finishSandboxJob(input.idemKey, {
           status: "DONE",
           containerId: res.containerId,
@@ -468,10 +629,12 @@ export class SandboxRunner {
         });
         return { ...res, reattached, launchCount: db.getSandboxJob(input.idemKey)!.launch_count };
       } catch (e) {
-        db.failRunningSandboxJob(input.idemKey, toolErrorOf(e), this.clock());
-        throw e;
+        const te = toolErrorOf(e);
+        db.failRunningSandboxJob(input.idemKey, errJson(te), this.clock());
+        throw te;
       } finally {
         this.inflight.delete(input.idemKey);
+        if (db.getSandboxJob(input.idemKey)?.status !== "RUNNING") await this.cleanup(containerId);
       }
     })();
 

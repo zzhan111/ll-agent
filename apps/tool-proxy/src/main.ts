@@ -24,17 +24,23 @@ const internalToken = process.env.INTERNAL_TOKEN ?? "dev-internal-token";
 const db = new ProxyDb(process.env.PROXY_DB ?? `./data/proxy-${domain}.sqlite`);
 const vault = Vault.fromEnv(domain, env, { mockFallback: conf.mockFallback });
 
+const csv = (v?: string) => (v ? v.split(",").map((x) => x.trim()).filter(Boolean) : []);
 const sandbox =
   domain === "tech"
     ? new SandboxRunner({
         db,
         llmProxyUrl: env.SANDBOX_LLM_BASE_URL ?? "http://127.0.0.1:8080/v1",
+        llmAllowedHosts: csv(env.SANDBOX_LLM_ALLOWED_HOSTS),
         driver: conf.sandboxDocker
           ? createDockerSandboxDriver({
               image: env.SANDBOX_IMAGE!,
               repoRoot: env.SANDBOX_REPO_ROOT!,
-              worktreeRoot: env.SANDBOX_WORKTREE_ROOT!,
+              scratchDir: env.SANDBOX_SCRATCH_DIR || undefined,
               network: env.SANDBOX_NETWORK,
+              user: env.SANDBOX_USER || undefined,
+              memory: env.SANDBOX_MEMORY || undefined,
+              cpus: env.SANDBOX_CPUS || undefined,
+              timeoutMs: env.SANDBOX_TIMEOUT_MS ? Number(env.SANDBOX_TIMEOUT_MS) : undefined,
             })
           : undefined,
       })
