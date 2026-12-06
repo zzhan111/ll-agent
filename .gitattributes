@@ -1,0 +1,7 @@
+# Keep LF everywhere (scripts run in Linux containers; tests compare file contents byte for byte),
+# also on Windows checkouts with core.autocrlf=true.
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.ico binary
+*.sqlite binary

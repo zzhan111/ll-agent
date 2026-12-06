@@ -13,7 +13,7 @@
     "cockpit": "node scripts/cockpit/build.mjs"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=22"
   },
   "devDependencies": {
     "dependency-cruiser": "^18.8.0",

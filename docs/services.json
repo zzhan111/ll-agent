@@ -177,8 +177,8 @@
     {
       "from": "external",
       "to": "gateway",
-      "label": "webhook / IM 回调（未验签）",
-      "basis": "CONTRACT.md External；入口开放，验签是 TODO",
+      "label": "webhook / IM 回调（验签，缺密钥时 401）",
+      "basis": "CONTRACT.md External；Sentry/钉钉/企微回调按各自密钥验签，未配置密钥时一律 401；钉钉 live 走 Stream 出站连接",
       "evidence": [
         {
           "file": "apps/gateway/src/gateway.ts",

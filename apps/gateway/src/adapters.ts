@@ -80,10 +80,15 @@ export function normalizeDingTalkMessage(body: any): Normalised<InboundText> {
       nativeId: msgId,
       sender: str(body.senderNick) ?? str(body.senderStaffId) ?? str(body.senderId) ?? "unknown",
       text,
-      conversationId: str(body.conversationId) ?? "",
+      conversationId: str(body.conversationId) ?? str(body.openConversationId) ?? "",
       msgId,
     },
   };
+}
+
+/** Who clicked a card button, across the field names DingTalk uses (userId / staffId / senderStaffId / operatorUserId). */
+export function cardActorOf(body: any): string | undefined {
+  return str(body?.userId) ?? str(body?.staffId) ?? str(body?.senderStaffId) ?? str(body?.operatorUserId) ?? undefined;
 }
 
 /**
@@ -92,7 +97,7 @@ export function normalizeDingTalkMessage(body: any): Normalised<InboundText> {
  */
 export function normalizeDingTalkCardAction(body: any): Normalised<CardAction> {
   if (!body || typeof body !== "object") return { ok: false, error: "body must be a JSON object" };
-  const outboxId = str(body.outTrackId);
+  const outboxId = str(body.outTrackId) ?? str(body.out_track_id);
   if (!outboxId) return { ok: false, error: "outTrackId required" };
   let content: any = body.content;
   if (typeof content === "string") {
@@ -102,10 +107,16 @@ export function normalizeDingTalkCardAction(body: any): Normalised<CardAction> {
       return { ok: false, error: "content is not valid JSON" };
     }
   }
-  const params = content?.cardPrivateData?.params ?? {};
-  const action = params.action;
-  if (action !== "approve" && action !== "reject") return { ok: false, error: `bad action: ${String(action)}` };
-  const out: CardAction = { channel: "dingtalk", nativeId: str(body.callbackId), outboxId, action, actor: str(body.userId) ?? "unknown" };
+  // Tolerate the shapes DingTalk uses across card versions: params under cardPrivateData / private / top level,
+  // the action either as params.action or as the clicked button id in actionIds.
+  const priv = content?.cardPrivateData ?? content?.privateData ?? content ?? {};
+  const params = priv?.params ?? content?.params ?? content?.value ?? {};
+  const fromIds = Array.isArray(priv?.actionIds) ? priv.actionIds.map(String).find((x: string) => /approve|reject/.test(x)) : undefined;
+  const rawAction = params.action ?? fromIds;
+  const action = typeof rawAction === "string" ? (/reject/.test(rawAction) ? "reject" : /approve/.test(rawAction) ? "approve" : rawAction) : rawAction;
+  if (action !== "approve" && action !== "reject") return { ok: false, error: `bad action: ${String(rawAction)}` };
+  const actor = cardActorOf(body) ?? "unknown";
+  const out: CardAction = { channel: "dingtalk", nativeId: str(body.callbackId), outboxId, action, actor };
   if (str(params.note)) out.note = String(params.note);
   if (typeof params.resume === "boolean") out.resume = params.resume;
   return { ok: true, value: out };
@@ -148,6 +159,12 @@ export interface ApprovalCardInput {
   status?: string;
   decidedBy?: string | null;
   decisionNote?: string | null;
+  callbackType?: "STREAM" | "HTTP";
+  expiresAt?: number | null;
+  artifactHash?: string | null;
+  checksSummary?: string | null;
+  rollbackHint?: string | null;
+  affectedPaths?: string[] | null;
 }
 
 export const DINGTALK_CARD_TEMPLATE_ID = "ll-agent.approval.v1";
@@ -163,22 +180,29 @@ export function argsPreview(args: unknown, max = 400): string {
 }
 
 const DOMAIN_LABEL: Record<string, string> = { tech: "技术运维 (SRE)", finance: "财务对账 (AP)" };
-const STATUS_LABEL: Record<string, string> = { PENDING: "⏳ 待审批", APPROVED: "✅ 已同意", REJECTED: "❌ 已拒绝" };
+const STATUS_LABEL: Record<string, string> = { PENDING: "⏳ 待审批", APPROVED: "✅ 已同意", REJECTED: "❌ 已拒绝", EXPIRED: "⌛ 已过期" };
 
 /**
  * DingTalk interactive card (互动卡片, `/v1.0/card/instances` shape): template id + outTrackId + cardParamMap,
- * plus the rendered card body so the mock IM console can display it. Button presses come back to
- * `/im/dingtalk/card-callback` with `outTrackId` = outbox id and `cardPrivateData.params.action`.
+ * plus the rendered card body so the mock IM console can display it. Button presses come back via Stream
+ * (`callbackType: "STREAM"`) or `/im/dingtalk/card-callback` with `outTrackId` = outbox id.
  */
 export function renderDingTalkApprovalCard(a: ApprovalCardInput) {
   const status = a.status ?? "PENDING";
   const title = `【需要审批】${a.tool}`;
   const preview = argsPreview(a.args);
   const pending = status === "PENDING";
+  const hitlLines: { type: string; text: string }[] = [];
+  if (a.affectedPaths?.length) hitlLines.push({ type: "markdown", text: `**影响范围**：\`${a.affectedPaths.join("`, `")}\`` });
+  if (a.artifactHash) hitlLines.push({ type: "markdown", text: `**产物锚点**：\`${a.artifactHash}\`` });
+  if (a.checksSummary) hitlLines.push({ type: "markdown", text: `**机器检查**：${a.checksSummary}` });
+  if (a.expiresAt) hitlLines.push({ type: "markdown", text: `**有效期至**：${new Date(a.expiresAt).toISOString()}` });
+  if (a.rollbackHint) hitlLines.push({ type: "markdown", text: `**回滚方式**：${a.rollbackHint}` });
+
   return {
     cardTemplateId: DINGTALK_CARD_TEMPLATE_ID,
     outTrackId: a.outboxId,
-    callbackType: "HTTP",
+    callbackType: a.callbackType ?? "STREAM",
     callbackRouteKey: "ll-gateway-card-callback",
     cardData: {
       cardParamMap: {
@@ -191,6 +215,11 @@ export function renderDingTalkApprovalCard(a: ApprovalCardInput) {
         status,
         decidedBy: a.decidedBy ?? "",
         decisionNote: a.decisionNote ?? "",
+        expiresAt: a.expiresAt ? String(a.expiresAt) : "",
+        artifactHash: a.artifactHash ?? "",
+        checksSummary: a.checksSummary ?? "",
+        rollbackHint: a.rollbackHint ?? "",
+        affectedPaths: a.affectedPaths?.join(", ") ?? "",
       },
     },
     imGroupOpenSpaceModel: { supportForward: false },
@@ -201,6 +230,7 @@ export function renderDingTalkApprovalCard(a: ApprovalCardInput) {
         { type: "markdown", text: `**摘要**：${a.summary || "（无）"}` },
         { type: "markdown", text: `**任务**：\`${a.taskId}\`　**工具**：\`${a.tool}\`` },
         { type: "markdown", text: `**参数预览**\n\`\`\`json\n${preview}\n\`\`\`` },
+        ...hitlLines,
         { type: "divider" },
         { type: "markdown", text: `**状态**：${STATUS_LABEL[status] ?? status}${a.decidedBy ? `（${a.decidedBy}）` : ""}${a.decisionNote ? `\n> ${a.decisionNote}` : ""}` },
         {

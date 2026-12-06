@@ -1,3 +1,4 @@
+import { createHash, timingSafeEqual } from "node:crypto";
 import { Hono } from "hono";
 import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
@@ -125,7 +126,7 @@ export function createHost(cfg: HostConfig) {
   app.get("/health", (c) => c.json({ ok: true, domain: cfg.domain }));
   app.use("*", async (c, next) => {
     if (c.req.path === "/health") return next();
-    if (c.req.header("authorization") !== `Bearer ${cfg.internalToken}`) return c.json({ ok: false, error: "unauthorized" }, 401);
+    if (!bearerMatches(c.req.header("authorization"), cfg.internalToken)) return c.json({ ok: false, error: "unauthorized" }, 401);
     return next();
   });
 
@@ -170,4 +171,10 @@ export function createHost(cfg: HostConfig) {
   });
 
   return { app, recoverAll, deliverTo };
+}
+
+/** Constant-time `Authorization: Bearer <token>` check. */
+function bearerMatches(header: string | undefined, token: string): boolean {
+  const h = (s: string) => createHash("sha256").update(s).digest();
+  return !!token && timingSafeEqual(h(header ?? ""), h(`Bearer ${token}`));
 }

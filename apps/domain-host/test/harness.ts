@@ -11,7 +11,7 @@ export const SECRET = "test-approval-secret";
 export const INTERNAL = "internal-tok";
 export const HOST_TOKEN = "host-tok";
 const dirs: string[] = [];
-afterEach(() => { while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true }); });
+afterEach(() => { while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }); });
 
 type Handler = (req: Request) => Response | Promise<Response>;
 export function network(routes: Record<string, Handler>): typeof fetch {
