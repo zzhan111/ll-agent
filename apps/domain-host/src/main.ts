@@ -29,7 +29,7 @@ const host = createHost({
       ? (template, registry) => {
           if (!env.LLM_API_KEY) throw new Error("LLM_MODE=openai requires LLM_API_KEY");
           const client = new OpenAI({ apiKey: env.LLM_API_KEY, baseURL: env.LLM_BASE_URL });
-          return new OpenAiModel({ client: client as any, model: env.LLM_MODEL ?? "gpt-4o-mini", template, registry });
+          return new OpenAiModel({ client: client as any, model: env.LLM_MODEL ?? "qwen-max", template, registry });
         }
       : undefined,
 });

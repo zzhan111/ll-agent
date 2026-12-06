@@ -29,7 +29,7 @@ const sandbox =
   domain === "tech"
     ? new SandboxRunner({
         db,
-        llmProxyUrl: env.SANDBOX_LLM_BASE_URL ?? "http://127.0.0.1:8080/v1",
+        llmProxyUrl: env.SANDBOX_LLM_BASE_URL ?? "http://127.0.0.1:3425/v1",
         llmAllowedHosts: csv(env.SANDBOX_LLM_ALLOWED_HOSTS),
         driver: conf.sandboxDocker
           ? createDockerSandboxDriver({
