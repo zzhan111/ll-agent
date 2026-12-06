@@ -185,7 +185,15 @@ export function createProxyApp(cfg: ProxyConfig) {
   // Console-only introspection of the mock outside world.
   app.get("/v1/_world", (c) => {
     if (!cfg.adminToken || bearer(c) !== cfg.adminToken) return err(c, 401, "UNAUTHENTICATED", "admin token required");
-    return c.json({ domain: cfg.domain, effects: cfg.db.world(), calls: cfg.db.callLog().slice(-100) });
+    const taskId = c.req.query("taskId") || undefined;
+    return c.json({ domain: cfg.domain, effects: cfg.db.world(taskId), calls: taskId ? [] : cfg.db.callLog().slice(-100) });
+  });
+
+  // Gateway-only: the host-verified sandbox result behind an approval card (changed files, checks), never LLM text.
+  app.get("/v1/_sandbox/:taskId/:sha", (c) => {
+    if (!cfg.adminToken || bearer(c) !== cfg.adminToken) return err(c, 401, "UNAUTHENTICATED", "admin token required");
+    const ev = cfg.db.sandboxEvidence(c.req.param("taskId"), c.req.param("sha"));
+    return ev ? c.json({ ok: true, ...ev }) : err(c, 404, "NOT_FOUND", "no finished sandbox job for this task and sha");
   });
 
   return app;

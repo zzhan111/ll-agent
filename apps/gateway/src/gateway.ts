@@ -20,7 +20,7 @@ import {
   verifySentrySignature,
   verifyWeComSignature,
 } from "./signatures.js";
-import type { Domain, GatewayDb } from "./db.js";
+import type { Domain, GatewayDb, MachineFacts } from "./db.js";
 import type { DingTalkCardTransport } from "./dingtalk-stream.js";
 
 export interface GatewayConfig {
@@ -79,16 +79,7 @@ export const DEMO_FINANCE_TEXT = "闲鱼回收订单 PO-2026-0417，实付 1600 
 /** Label of the mock IM outbox recipient; live cards go to `approvalTargets`. */
 const APPROVER_BY_DOMAIN: Record<Domain, string> = { tech: "sre-oncall", finance: "finance-approvers" };
 
-/** Approval-card fields re-derived from the stored outbox args, so every render (initial and updates) has them. */
-function cardFields(args: unknown) {
-  const a = args && typeof args === "object" ? (args as Record<string, unknown>) : {};
-  return {
-    artifactHash: typeof a.candidateSha === "string" ? a.candidateSha : null,
-    checksSummary: typeof a.checksSummary === "string" ? a.checksSummary : null,
-    rollbackHint: typeof a.rollbackHint === "string" ? a.rollbackHint : null,
-    affectedPaths: Array.isArray(a.changedFiles) ? a.changedFiles.map(String) : null,
-  };
-}
+const NO_MACHINE_FACTS: MachineFacts = { artifactHash: null, affectedPaths: null, checksSummary: null, rollbackHint: null };
 
 /** `<prefix>-<first 10 hex of sha256(requestId)>` */
 export function deriveTaskId(prefix: "sre" | "ap", requestId: string): string {
@@ -346,7 +337,7 @@ export function createGatewayRuntime(cfg: GatewayConfig) {
       // e.g. OUTBOX_ALREADY_APPROVED: the kernel is authoritative, leave our row as is.
       if (hb.ok === false) return { status: 409, body };
 
-      const card = renderDingTalkApprovalCard({ ...row, ...cardFields(row.args), status: decision, decidedBy: a.actor, decisionNote: a.note ?? null });
+      const card = renderDingTalkApprovalCard({ ...row, ...(row.machine ?? NO_MACHINE_FACTS), status: decision, decidedBy: a.actor, decisionNote: a.note ?? null });
       if (db.decideApproval(row.outboxId, { status: decision, by: a.actor, note: a.note ?? null, at: now(), card })) {
         db.pushIm({ channel: "dingtalk", kind: "card_update", toUser: APPROVER_BY_DOMAIN[row.domain], payload: card, createdAt: now() });
         if (cfg.cardTransport) {
@@ -444,6 +435,28 @@ export function createGatewayRuntime(cfg: GatewayConfig) {
     return next();
   });
 
+  /**
+   * Card facts come from the tool proxy's record of the sandbox job that produced `candidateSha` (files the
+   * host saw change, checks it recorded), never from tool args the model wrote. Proxy unreachable -> throws,
+   * so the push fails and the kernel retries.
+   */
+  async function machineFacts(domain: Domain, taskId: string, args: unknown): Promise<MachineFacts> {
+    const sha = args && typeof args === "object" ? (args as Record<string, unknown>).candidateSha : undefined;
+    if (typeof sha !== "string" || !sha) return NO_MACHINE_FACTS;
+    const r = await callJson(`${trim(cfg.proxyUrls[domain])}/v1/_sandbox/${encodeURIComponent(taskId)}/${encodeURIComponent(sha)}`, {
+      headers: { authorization: `Bearer ${cfg.adminToken}` },
+    });
+    if (r.status === 404) return { ...NO_MACHINE_FACTS, artifactHash: sha, checksSummary: "⚠ 代理没有该 SHA 的沙箱检查记录，产物未经机器验证" };
+    if (r.status !== 200) throw new Error(`tool-proxy sandbox lookup ${r.status}`);
+    const checks = r.body?.checks;
+    return {
+      artifactHash: sha,
+      affectedPaths: Array.isArray(r.body?.changedFiles) ? r.body.changedFiles.map(String) : null,
+      checksSummary: checks ? `${String(checks.summary ?? "")}（${Number(checks.rounds)} 轮，proxy 记录）` : null,
+      rollbackHint: typeof r.body?.baseSha === "string" ? `git revert 该合并提交，或回到基线 ${r.body.baseSha.slice(0, 12)}` : null,
+    };
+  }
+
   app.post("/internal/approvals", async (c) => {
     const b = await readJson(c);
     if (b === undefined) return send(c, badJson);
@@ -452,6 +465,15 @@ export function createGatewayRuntime(cfg: GatewayConfig) {
       return c.json({ ok: false, error: "BAD_REQUEST", message: "domain (tech|finance), taskId, outbox.id and outbox.tool required" }, 400);
     const t = now();
     const expiresAt = typeof ob.expiresAt === "number" ? ob.expiresAt : t + approvalTtlMs;
+    let machine: MachineFacts = NO_MACHINE_FACTS;
+    if (!db.getApproval(ob.id)) {
+      try {
+        machine = await machineFacts(b.domain, b.taskId, ob.args);
+      } catch (e) {
+        log(`[gateway] machine facts for ${ob.id} unavailable: ${errMsg(e)}`);
+        return c.json({ ok: false, error: "PROXY_UNAVAILABLE", message: errMsg(e) }, 502);
+      }
+    }
     const card = renderDingTalkApprovalCard({
       outboxId: ob.id,
       domain: b.domain,
@@ -460,9 +482,9 @@ export function createGatewayRuntime(cfg: GatewayConfig) {
       args: ob.args,
       summary: ob.summary ?? "",
       expiresAt,
-      ...cardFields(ob.args),
+      ...machine,
     });
-    const inserted = db.insertApproval({ outboxId: ob.id, domain: b.domain, taskId: b.taskId, tool: ob.tool, args: ob.args, summary: ob.summary ?? "", card, createdAt: t, expiresAt });
+    const inserted = db.insertApproval({ outboxId: ob.id, domain: b.domain, taskId: b.taskId, tool: ob.tool, args: ob.args, summary: ob.summary ?? "", card, createdAt: t, expiresAt, machine });
     if (inserted) db.pushIm({ channel: "dingtalk", kind: "approval_card", toUser: APPROVER_BY_DOMAIN[b.domain as Domain], payload: card, createdAt: t });
     const row = db.getApproval(ob.id)!;
     let cardRef = row.cardRef ?? `card-${ob.id}`;
@@ -549,7 +571,7 @@ export function createGatewayRuntime(cfg: GatewayConfig) {
     const taskId = c.req.param("taskId");
     const snapRes = await proxy(`${trim(cfg.hosts[d].url)}/tasks/${encodeURIComponent(taskId)}`, { headers: internalHeaders });
     if (snapRes.status >= 400) return send(c, snapRes);
-    const worldRes = await proxy(`${trim(cfg.proxyUrls[d])}/v1/_world`, { headers: { authorization: `Bearer ${cfg.adminToken}` } });
+    const worldRes = await proxy(`${trim(cfg.proxyUrls[d])}/v1/_world?taskId=${encodeURIComponent(taskId)}`, { headers: { authorization: `Bearer ${cfg.adminToken}` } });
     // An evidence bundle without the external-effects ledger would read as "nothing happened": refuse instead.
     if (worldRes.status >= 300 || !Array.isArray(worldRes.body?.effects)) {
       return c.json({ ok: false, error: "WORLD_UNAVAILABLE", message: "tool-proxy effects ledger unavailable; evidence would be incomplete", proxyStatus: worldRes.status }, 502);

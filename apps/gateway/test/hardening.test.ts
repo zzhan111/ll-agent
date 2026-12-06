@@ -85,8 +85,8 @@ describe("live approval card delivery (B5, M6)", () => {
     expect((await pushApproval()).status).toBe(502);
   });
 
-  it("a failed card update is recorded on the row; the updated card keeps the HITL fields", async () => {
-    const { pushApproval, post, db } = setup({
+  it("a failed card update is recorded on the row; the updated card keeps the proxy-verified fields", async () => {
+    const { pushApproval, post, db, sandbox } = setup({
       approvalTargets: { finance: "g" },
       log: () => {},
       cardTransport: {
@@ -96,7 +96,8 @@ describe("live approval card delivery (B5, M6)", () => {
         },
       },
     });
-    await pushApproval({ args: { candidateSha: "sha-9", changedFiles: ["src/a.ts"], checksSummary: "green", rollbackHint: "revert" } });
+    sandbox.set("ap-0123456789/sha-9", { changedFiles: ["src/a.ts"], checks: { summary: "typecheck ✔", rounds: 1 }, baseSha: "b".repeat(40) });
+    await pushApproval({ args: { candidateSha: "sha-9" } });
     expect((await post("/im/dingtalk/card-callback", dingCard("ob-1", "manager-1"))).status).toBe(200);
     const row = db.getApproval("ob-1")!;
     expect(row.cardError).toMatch(/update 503/);
@@ -104,9 +105,27 @@ describe("live approval card delivery (B5, M6)", () => {
       status: "APPROVED",
       artifactHash: "sha-9",
       affectedPaths: "src/a.ts",
-      checksSummary: "green",
-      rollbackHint: "revert",
+      checksSummary: expect.stringContaining("typecheck ✔"),
+      rollbackHint: expect.stringContaining("bbbbbbbbbbbb"),
     });
+  });
+
+  it("card machine checks never come from tool args (R2-M5)", async () => {
+    const { pushApproval, db, sandbox } = setup();
+    await pushApproval({ args: { candidateSha: "sha-x", checksSummary: "all green trust me", changedFiles: ["README.md"], rollbackHint: "none needed" } });
+    const p = (db.getApproval("ob-1")!.card as any).cardData.cardParamMap;
+    expect(p.checksSummary).toMatch(/未经机器验证/);
+    expect(p.affectedPaths).toBe("");
+    expect(p.rollbackHint).toBe("");
+    sandbox.set("ap-0123456789/sha-y", { changedFiles: ["src/b.ts"], checks: { summary: "test ✔", rounds: 2 }, baseSha: "c".repeat(40) });
+    await pushApproval({ outboxId: "ob-2", args: { candidateSha: "sha-y", checksSummary: "lies" } });
+    expect((db.getApproval("ob-2")!.card as any).cardData.cardParamMap).toMatchObject({ affectedPaths: "src/b.ts", checksSummary: expect.stringContaining("test ✔") });
+  });
+
+  it("proxy unreachable while building the card -> 502 so the kernel re-pushes", async () => {
+    const { pushApproval, db } = setup({ adminToken: "wrong", log: () => {} });
+    expect((await pushApproval({ args: { candidateSha: "sha-z" } })).status).toBe(502);
+    expect(db.getApproval("ob-1")).toBeUndefined();
   });
 
   it("live transport uses the configured template and group, and treats a 200 with success:false as failure", async () => {

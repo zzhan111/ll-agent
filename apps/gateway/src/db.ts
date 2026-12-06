@@ -22,6 +22,15 @@ export interface ApprovalRecord {
   cardRef: string | null;
   /** Last live card delivery/update error, kept so it is visible and retryable. */
   cardError: string | null;
+  /** Card facts verified by the tool proxy (sandbox_jobs), never taken from tool args. */
+  machine: MachineFacts | null;
+}
+
+export interface MachineFacts {
+  artifactHash: string | null;
+  affectedPaths: string[] | null;
+  checksSummary: string | null;
+  rollbackHint: string | null;
 }
 
 export interface ImMessage {
@@ -75,6 +84,7 @@ export class GatewayDb {
     }
     if (!approvalCols.some((c) => c.name === "card_ref")) this.db.exec("ALTER TABLE approvals ADD COLUMN card_ref TEXT");
     if (!approvalCols.some((c) => c.name === "card_error")) this.db.exec("ALTER TABLE approvals ADD COLUMN card_error TEXT");
+    if (!approvalCols.some((c) => c.name === "machine")) this.db.exec("ALTER TABLE approvals ADD COLUMN machine TEXT");
     this.db.exec("CREATE INDEX IF NOT EXISTS approvals_task ON approvals(domain, task_id)");
   }
 
@@ -128,13 +138,13 @@ export class GatewayDb {
   // ---- approvals ----
 
   /** Returns true if the row was newly inserted. */
-  insertApproval(a: { outboxId: string; domain: Domain; taskId: string; tool: string; args: unknown; summary: string; card: unknown; createdAt: number; expiresAt?: number | null }): boolean {
+  insertApproval(a: { outboxId: string; domain: Domain; taskId: string; tool: string; args: unknown; summary: string; card: unknown; createdAt: number; expiresAt?: number | null; machine?: MachineFacts | null }): boolean {
     const r = this.db
       .prepare(
-        `INSERT OR IGNORE INTO approvals(outbox_id,domain,task_id,tool,args,summary,status,created_at,expires_at,card)
-         VALUES (?,?,?,?,?,?,'PENDING',?,?,?)`,
+        `INSERT OR IGNORE INTO approvals(outbox_id,domain,task_id,tool,args,summary,status,created_at,expires_at,card,machine)
+         VALUES (?,?,?,?,?,?,'PENDING',?,?,?,?)`,
       )
-      .run(a.outboxId, a.domain, a.taskId, a.tool, JSON.stringify(a.args ?? null), a.summary, a.createdAt, a.expiresAt ?? null, JSON.stringify(a.card));
+      .run(a.outboxId, a.domain, a.taskId, a.tool, JSON.stringify(a.args ?? null), a.summary, a.createdAt, a.expiresAt ?? null, JSON.stringify(a.card), a.machine ? JSON.stringify(a.machine) : null);
     return r.changes === 1;
   }
 
@@ -220,5 +230,6 @@ function toApproval(r: any): ApprovalRecord {
     card: r.card ? JSON.parse(r.card) : null,
     cardRef: r.card_ref ?? null,
     cardError: r.card_error ?? null,
+    machine: r.machine ? JSON.parse(r.machine) : null,
   };
 }
