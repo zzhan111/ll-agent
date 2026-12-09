@@ -5,7 +5,6 @@
 // Callers are untrusted: no request, however malformed or aborted, may take the process down.
 import { createServer } from "node:http";
 import { isIP } from "node:net";
-import { once } from "node:events";
 
 const port = Number(process.env.PORT ?? 3425);
 const key = process.env.LLM_API_KEY ?? "";
@@ -51,6 +50,24 @@ const fail = (res, status, error) => {
   res.end(JSON.stringify({ error }));
 };
 const redact = (text) => (key ? text.split(key).join("[redacted]") : text);
+
+function waitForDrain(res) {
+  if (res.destroyed || res.closed) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const done = (error) => {
+      res.off("drain", drained);
+      res.off("close", drained);
+      res.off("error", failed);
+      if (error) reject(error);
+      else resolve();
+    };
+    const drained = () => done();
+    const failed = (error) => done(error);
+    res.once("drain", drained);
+    res.once("close", drained);
+    res.once("error", failed);
+  });
+}
 
 let active = 0;
 
@@ -99,8 +116,8 @@ async function handle(req, res) {
     res.writeHead(r.status, { "content-type": type });
     if (r.body)
       for await (const c of r.body) {
-        if (res.destroyed) break;
-        if (!res.write(c)) await Promise.race([once(res, "drain"), once(res, "close")]); // slow readers don't pile up memory
+        if (res.destroyed || res.closed) break;
+        if (!res.write(c)) await waitForDrain(res); // slow readers don't pile up memory or listeners
       }
     res.end();
   } finally {
@@ -114,7 +131,7 @@ createServer((req, res) => {
   res.on("close", () => active--);
   handle(req, res).catch((e) => {
     // Aborted uploads, resets and upstream failures end up here; the process keeps serving.
-    if (req.aborted || req.destroyed) return res.destroy();
+    if (req.aborted || !req.complete || res.destroyed || res.closed) return res.destroy();
     fail(res, 502, `upstream: ${redact(String(e?.message ?? e))}`);
   });
 }).listen(port, () => console.log(`[llm-relay] :${port} -> ${upstream?.href ?? "(no upstream)"}`));

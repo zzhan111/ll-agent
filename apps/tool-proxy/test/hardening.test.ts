@@ -202,7 +202,7 @@ function gitRepo(): string {
  * Real git and a real tar; `docker` is emulated: each container is a directory whose /workspace receives the
  * streamed archive (`cp -a -`), `start` runs `act` against it like the sandbox image would, `cp` copies it out.
  */
-function fakeDocker(act: (workspace: string) => void, report: unknown = { checksSummary: "typecheck ✔", rounds: 1, changedFiles: ["src/a.ts"] }) {
+function fakeDocker(act: (workspace: string) => void, report: unknown = { checksSummary: "typecheck ✔", rounds: 1, changedFiles: ["src/a.ts"] }, tarFormat?: string) {
   const calls: string[][] = [];
   const root = tmp("fake-docker-");
   const containers = new Map<string, { dir: string; base: string; state: string }>();
@@ -212,6 +212,7 @@ function fakeDocker(act: (workspace: string) => void, report: unknown = { checks
     if (cmd !== "docker") return defaultExec(cmd, args, o);
     calls.push(args);
     const [sub] = args;
+    if (sub === "ps") return ok([...containers].map(([name, c]) => `${name} ${c.state}`).join("\n"));
     if (sub === "create") {
       const name = args[args.indexOf("--name") + 1]!;
       const base = args.find((a) => a.startsWith("ll.base="))!.slice("ll.base=".length);
@@ -230,7 +231,7 @@ function fakeDocker(act: (workspace: string) => void, report: unknown = { checks
       return ok();
     }
     if (sub === "cp" && args[2] === "-") {
-      const raw = execFileSync("tar", ["-c", "-f", "-", "-C", join(c.dir, "workspace"), "."], { maxBuffer: 64 * 1024 * 1024 });
+      const raw = execFileSync("tar", [...(tarFormat ? [`--format=${tarFormat}`] : []), "-c", "-f", "-", "-C", join(c.dir, "workspace"), "."], { maxBuffer: 64 * 1024 * 1024 });
       return { code: 0, stdout: "", stderr: "", raw };
     }
     if (sub === "cp") throw new Error(`unexpected docker cp ${args.join(" ")}`);
@@ -269,6 +270,23 @@ describe("docker sandbox driver: host-side isolation (B1, R2-B1)", () => {
     expect(readFileSync(join(repo, "src/a.ts"), "utf8")).toBe("export const a = 1;\n");
     expect(execFileSync("git", ["-C", repo, "status", "--porcelain"], { encoding: "utf8" })).toBe("");
     expect(containers.size).toBe(0); // removed after DONE was persisted
+  });
+
+  it.skipIf(process.platform === "win32").each(["pax", "gnu"])("%s archives preserve tracked long/Chinese relative symlinks but reject new symlinks (R5-M2)", async (format) => {
+    const repo = gitRepo();
+    const longTarget = `../docs/${"long-".repeat(24)}file.txt`;
+    const chineseTarget = "../docs/参考资料.txt";
+    symlinkSync(longTarget, join(repo, "src/long-link"));
+    symlinkSync(chineseTarget, join(repo, "src/中文链接"));
+    execFileSync("git", ["-C", repo, "add", "-A"]);
+    execFileSync("git", ["-C", repo, "-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "tracked symlinks"]);
+    const unchanged = fakeDocker((ws) => writeFileSync(join(ws, "src/a.ts"), "normal change\n"), undefined, format);
+    const result = await run(repo, unchanged.exec);
+    expect(result.changedFiles).toEqual(["src/a.ts"]);
+    expect(execFileSync("git", ["-C", repo, "show", `${result.candidateSha}:src/long-link`], { encoding: "utf8" })).toBe(longTarget);
+    expect(execFileSync("git", ["-C", repo, "show", `${result.candidateSha}:src/中文链接`], { encoding: "utf8" })).toBe(chineseTarget);
+    const added = fakeDocker((ws) => symlinkSync(longTarget, join(ws, "src/new-link")), undefined, format);
+    await expect(run(repo, added.exec)).rejects.toMatchObject({ code: "OWNED_PATHS_VIOLATION", status: 403 });
   });
 
   it("archive files are owned by the sandbox user, not root", async () => {
@@ -473,14 +491,59 @@ describe("docker sandbox driver: host-side isolation (B1, R2-B1)", () => {
     expect(peak).toBe(3);
   });
 
-  it("a docker daemon error during reattach is a 502, not a relaunch next to a live container", async () => {
+  it.each([NaN, Infinity, 0, -1, 1.5])("invalid concurrency %s fails closed", (maxConcurrent) => {
+    expect(() => new SandboxRunner({ db: new ProxyDb(":memory:"), maxConcurrent })).toThrow(/positive integer/);
+  });
+
+  it.each(["inspect", "wait"])("a daemon outage at %s keeps the job/container and permits an HTTP retry with the same key (R5-M3)", async (failedCommand) => {
     const db = new ProxyDb(":memory:");
-    db.insertSandboxJob({ idemKey: input.idemKey, taskId: "sre-1", containerId: "ll-sb-x", startedAt: 1 });
-    const exec: ExecFn = async (cmd, args) =>
-      cmd === "docker" && args[0] === "inspect" ? { code: 1, stdout: "", stderr: "Cannot connect to the Docker daemon", raw: Buffer.alloc(0) } : { code: 0, stdout: "", stderr: "", raw: Buffer.alloc(0) };
-    const p = new SandboxRunner({ db, log: () => {}, driver: createDockerSandboxDriver({ image: "sb:1", repoRoot: tmp("r-"), scratchDir: tmp("s-"), exec }) }).runBlueprint(input);
-    await expect(p).rejects.toMatchObject({ code: "SANDBOX_HOST_ERROR", status: 502 });
-    expect(db.getSandboxJob(input.idemKey)!.launch_count).toBe(1);
+    const repo = gitRepo();
+    const { exec, calls, containers } = fakeDocker((ws) => writeFileSync(join(ws, "src/a.ts"), "recovered\n"));
+    const opts = { image: "sb:1", repoRoot: repo, scratchDir: tmp("s-") };
+    let waiting = false;
+    const crash: ExecFn = (cmd, args, o) => cmd === "docker" && args[0] === "wait" ? (waiting = true, new Promise(() => {})) : exec(cmd, args, o);
+    void new SandboxRunner({ db, driver: createDockerSandboxDriver({ ...opts, exec: crash }) }).runBlueprint(input);
+    for (let n = 0; n < 100 && !waiting; n++) await new Promise((r) => setTimeout(r, 20));
+    expect(waiting).toBe(true);
+    calls.length = 0;
+    let down = true;
+    const flaky: ExecFn = (cmd, args, o) => cmd === "docker" && args[0] === failedCommand && down
+      ? Promise.resolve({ code: 1, stdout: "", stderr: "Cannot connect to the Docker daemon", raw: Buffer.alloc(0) }) : exec(cmd, args, o);
+    const sandbox = new SandboxRunner({ db, driver: createDockerSandboxDriver({ ...opts, exec: flaky }) });
+    const app = createProxyApp({ domain: "tech", db, approvalSecret: SECRET, callers: { tok: { name: "h" } }, sandbox });
+    const call = () => app.request("/v1/tools/sandbox_run_blueprint", {
+      method: "POST", headers: { "content-type": "application/json", authorization: "Bearer tok", "x-task-id": input.taskId, "idempotency-key": input.idemKey },
+      body: JSON.stringify({ args: { task_prompt: input.taskPrompt, owned_paths: input.ownedPaths } }),
+    });
+    const first = await call();
+    expect(first.status).toBe(502);
+    expect(db.getSandboxJob(input.idemKey)).toMatchObject({ status: "RUNNING", launch_count: 1 });
+    expect(db.db.prepare("SELECT status, response FROM idem WHERE key=?").get(input.idemKey)).toEqual({ status: "IN_FLIGHT", response: null });
+    expect(calls.some((c) => c[0] === "rm")).toBe(false);
+    expect(containers.size).toBe(1);
+    down = false;
+    const retry = await call();
+    expect(retry.status).toBe(200);
+    expect(await retry.json()).toMatchObject({ ok: true, result: { reattached: true, launchCount: 1 } });
+    expect(db.getSandboxJob(input.idemKey).status).toBe("DONE");
+    expect(containers.size).toBe(0);
+  });
+
+  it("a restarted proxy counts an orphan even without a DB row, and only starts new work once it exits (R5-M3)", async () => {
+    const db = new ProxyDb(":memory:");
+    const { exec, calls, containers } = fakeDocker(() => {});
+    containers.set("orphan", { dir: "unused", base: "unused", state: "running" });
+    const logs: string[] = [];
+    const sandbox = new SandboxRunner({ db, log: (m) => logs.push(m), driver: createDockerSandboxDriver({ image: "sb:1", repoRoot: gitRepo(), scratchDir: tmp("s-"), exec }) });
+    await sandbox.initialize();
+    expect(logs.join("\n")).toContain("orphan");
+    await expect(sandbox.runBlueprint(input)).rejects.toMatchObject({ code: "SANDBOX_BUSY", status: 429 });
+    expect(calls.some((c) => c[0] === "create" || c[0] === "rm")).toBe(false);
+    expect(db.getSandboxJob(input.idemKey).status).toBe("RUNNING");
+    containers.get("orphan")!.state = "exited";
+    await expect(sandbox.runBlueprint(input)).resolves.toMatchObject({ changedFiles: [] });
+    expect(calls.filter((c) => c[0] === "create")).toHaveLength(1);
+    expect(containers.has("orphan")).toBe(true);
   });
 
   it("a DONE row whose container survived a crash is cleaned up on the next call", async () => {

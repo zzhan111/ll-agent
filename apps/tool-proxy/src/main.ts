@@ -47,6 +47,9 @@ const sandbox =
       })
     : undefined;
 
+// Discover surviving containers before accepting work; each attempt rechecks their current capacity.
+await sandbox?.initialize();
+
 const gitee = conf.giteeLive
   ? createLiveGiteeAdapter({ owner: env.GITEE_OWNER!, repo: env.GITEE_REPO!, apiBase: env.GITEE_API_BASE })
   : undefined;

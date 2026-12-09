@@ -81,6 +81,29 @@ const protoTokens = await Promise.all(
 );
 ok(protoTokens.every((s) => s === 401), `prototype member names are not host tokens (${protoTokens.join(", ")})`);
 
+console.log("\n== orphan capacity after proxy restart (R5-M3) ==");
+const orphan = `ll-orphan-${run}`;
+const orphanKey = `sre-e2e:${run}:after-orphan`;
+const orphanArgs = { task_prompt: `add the e2e marker (${run}-after-orphan)`, owned_paths: ["src/**"], checks: ["syntax"] };
+try {
+  sh("docker", ["run", "-d", "--name", orphan, "--label", "ll.sandbox=1", "--network", "ll-sandbox", "--entrypoint", "node",
+    env.SANDBOX_IMAGE || "ll-agent-sandbox:local", "-e", "setInterval(() => {}, 1000)"]);
+  sh("docker", ["restart", proxyCtr]);
+  let ready = false;
+  for (let i = 0; i < 60 && !ready; i++) {
+    ready = await fetch(`${PROXY}/health`, { signal: AbortSignal.timeout(1000) }).then((r) => r.ok, () => false);
+    if (!ready) await new Promise((r) => setTimeout(r, 500));
+  }
+  if (!ready) throw new Error("proxy-tech did not recover after restart");
+  const blocked = await sandbox(orphanKey, orphanArgs);
+  ok(blocked.status === 429 && blocked.body.error?.code === "SANDBOX_BUSY", "a surviving orphan blocks new work after restart", JSON.stringify(blocked));
+  ok(sh("docker", ["ps", "--filter", "label=ll.sandbox=1", "--format", "{{.Names}}"]) === orphan, "the orphan stays alive and no second sandbox starts");
+} finally {
+  tryRun("docker", ["rm", "-f", "-v", orphan]);
+}
+const afterOrphan = await sandbox(orphanKey, orphanArgs);
+ok(afterOrphan.status === 200 && !afterOrphan.replay, "the same idempotency key succeeds after capacity returns (429 was not cached)", JSON.stringify(afterOrphan));
+
 const net = JSON.parse(sh("docker", ["network", "inspect", "ll-sandbox"]))[0];
 ok(net.Internal === true, "the sandbox network is internal (no route out)");
 const members = Object.values(net.Containers ?? {}).map((c) => c.Name);

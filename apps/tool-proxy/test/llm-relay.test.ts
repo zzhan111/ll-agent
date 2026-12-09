@@ -1,6 +1,7 @@
 // scripts/llm-relay.mjs is the only path from untrusted callers (hosts, sandboxes) to the model and its key.
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { createServer, type Server } from "node:http";
+import { createServer, get, type Server } from "node:http";
+import { once } from "node:events";
 import { connect, type AddressInfo } from "node:net";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
@@ -15,7 +16,7 @@ afterEach(() => {
 async function upstream(handler: Parameters<typeof createServer>[1]): Promise<string> {
   const srv: Server = createServer(handler);
   await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
-  cleanup.push(() => srv.close());
+  cleanup.push(() => { srv.closeAllConnections(); srv.close(); });
   return `http://127.0.0.1:${(srv.address() as AddressInfo).port}/v1`;
 }
 
@@ -60,6 +61,52 @@ describe("llm-relay", () => {
     expect(await err.text()).not.toContain(KEY);
     expect((await fetch(`${url}/v1/models`, { method: "POST" })).status).toBe(403);
   });
+
+  it("returns 502 JSON for refused connections and upstream deadlines after a complete upload (R5-M1)", async () => {
+    const closed = createServer();
+    await new Promise<void>((r) => closed.listen(0, "127.0.0.1", r));
+    const port = (closed.address() as AddressInfo).port;
+    await new Promise<void>((r) => closed.close(() => r()));
+    const stalled = await upstream(() => {});
+    for (const target of [`http://127.0.0.1:${port}/v1`, stalled]) {
+      const { url } = await relay({ LLM_UPSTREAM: target, LLM_RELAY_TIMEOUT_MS: "100" });
+      const r = await fetch(`${url}/v1/chat/completions`, { method: "POST", body: "{}" });
+      expect(r.status).toBe(502);
+      expect(await r.json()).toMatchObject({ error: expect.stringMatching(/^upstream: /) });
+    }
+  });
+
+  it("scrubs credentials from thrown upstream errors as well as error bodies (R5-M1)", async () => {
+    const preload = `globalThis.fetch = async () => { throw new Error('upstream echoed ' + process.env.LLM_API_KEY) }`;
+    const { url } = await relay({ LLM_UPSTREAM: "http://127.0.0.1:3425/v1", NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(preload)}` });
+    const r = await fetch(`${url}/v1/models`);
+    expect(r.status).toBe(502);
+    expect(await r.json()).toEqual({ error: "upstream: upstream echoed [redacted]" });
+  });
+
+  it("streams to a slow reader without accumulating drain/close/error listeners (R5-M1)", async () => {
+    const chunk = Buffer.alloc(64 * 1024, 120);
+    const count = 128;
+    const up = await upstream(async (_q, s) => {
+      s.writeHead(200, { "content-type": "text/event-stream", "content-length": chunk.length * count });
+      for (let i = 0; i < count; i++) if (!s.write(chunk)) await once(s, "drain");
+      s.end();
+    });
+    const { url, child } = await relay({ LLM_UPSTREAM: up });
+    let stderr = "";
+    child.stderr!.on("data", (d) => { stderr += String(d); });
+    const bytes = await new Promise<number>((resolve, reject) => {
+      get(`${url}/v1/models`, (r) => {
+        let bytes = 0;
+        r.on("error", reject);
+        r.on("data", (c) => { bytes += c.length; r.pause(); setTimeout(() => r.resume(), 2); });
+        r.on("end", () => resolve(bytes));
+      }).on("error", reject);
+    });
+    expect(bytes).toBe(chunk.length * count);
+    expect(stderr).not.toContain("MaxListenersExceededWarning");
+    expect(child.exitCode).toBe(null);
+  }, 20_000);
 
   it.each(["http://gateway:4000/v1", "http://proxy-tech.:4101/v1", "http://169.254.169.254/v1", "http://[::ffff:169.254.169.254]/v1", "file:///etc/v1"])(
     "refuses to start with upstream %s",

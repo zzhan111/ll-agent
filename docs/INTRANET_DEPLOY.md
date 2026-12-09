@@ -9,6 +9,8 @@ node scripts/init-intranet-env.mjs
 
 > **联调状态**：钉钉（`DINGTALK_MODE=live`、`FINANCE_DINGTALK_MODE=live`）和 Gitee（`GITEE_MODE=live`）的 live 适配器尚未在真实钉钉企业、真实 Gitee 仓库上联调过，字段解析按文档并做了容错。默认保持 `fixture`；按 [WINDOWS_E2E.md](./WINDOWS_E2E.md) B 段联调通过之前，不要接入真实业务群和生产代码仓库。docker 沙箱已在真实 Docker daemon（Linux）上跑通 `scripts/e2e-docker.mjs`。
 
+> **试点边界与延期前提**：当前只适合单机、小范围可信管理员内网试点。控制台的 memory/resume 等非审批写操作尚未按域隔离，也没有短期会话与即时吊销；向多部门操作员开放或跨非 TLS 内网访问之前必须补齐。钉钉 live 接入真实审批群之前，必须把卡片中的宿主核验结果（改动文件、候选提交）与沙箱自报检查结果分别标注，并补齐缺少 candidateSha 时的提醒；目前「proxy 记录」不代表检查由宿主独立执行。
+
 任何服务在 `live` / `docker` 模式下缺少必填变量、或共享密钥仍是 `dev-*` / `change-me*` 占位值时都会**拒绝启动**，不会静默回落到 fixture 或 mock 密钥。
 
 ## 2. 钉钉企业内部应用（Stream 出站模式 · 零公网入站端口）
@@ -40,10 +42,11 @@ node scripts/init-intranet-env.mjs
    ```
    需在 `.env` 设置 `SANDBOX_REPO_HOST_DIR=<宿主机上的 git 仓库>`（只挂给 `proxy-tech`，沙箱容器本身不挂任何宿主路径）与 `DOCKER_SOCKET_GID`（`stat -c %g /var/run/docker.sock`；Docker Desktop 填 `0`）。工作方式：
    - `proxy-tech` 用 `git archive` + `docker cp` 把基线提交推进容器内的匿名卷，容器 `--read-only`、非 root（`SANDBOX_USER`，默认 `1000:1000`）、限制内存/CPU/进程数，只接入内部网络 `ll-sandbox`，该网络上只有 `llm-relay-sandbox`（只放行推理接口，持有 key）。
-   - 跑完后 `docker cp` 取回结果，由宿主机用临时 index 与基线做 `git diff`：越界、改受保护文件（`.git/**`、任意层级的 `Dockerfile`/`.env`、compose、`scripts/cockpit/**` 等）、符号链接一律 403。通过的改动提交为 `refs/ll-sandbox/<容器名>`，容器在结果落库后删除。
+   - 跑完后 `docker cp` 取回结果，由宿主机用临时 index 与基线做 `git diff`：越界、改受保护文件（`.git/**`、任意层级的 `Dockerfile`/`.env`、compose、`scripts/cockpit/**` 等）、新增或修改符号链接一律 403。仓库既有且未改动的符号链接保留，包括长路径和中文相对链接。通过的改动提交为 `refs/ll-sandbox/<容器名>`，容器在结果落库后删除。
    - 审批卡片上的「改动文件 / 检查结果」由网关向 `proxy-tech` 的 `GET /v1/_sandbox/:taskId/:sha` 查询，不采信模型传来的参数。
    - `docker/sandbox` 是参考镜像（`SANDBOX_IMAGE`，默认 `ll-agent-sandbox:local`），可换成自己的；约定见 `docker/sandbox/run.mjs` 文件头。
    - 同一时间只跑一个沙箱（`SANDBOX_MAX_CONCURRENT=1`，其余排队）。原因：所有沙箱共用 `ll-sandbox` 网络，而这个网络不能关 ICC（关了沙箱也连不上同网络上的 `llm-relay-sandbox`），并发时一个沙箱就能访问另一个。改成每个沙箱一个独立 internal 网络之前，不要调大这个值。
+   - 并发值必须为正整数，非法值拒绝启动。proxy 启动时识别带 `ll.sandbox=1` 的遗留容器，每次任务也重新查询 daemon；活跃遗留容器占满槽位时新任务返回可重试的 429，不会并行启动。daemon 短暂不可用时保留 RUNNING 作业、容器与幂等键指纹，不缓存终态 502；恢复后用同一个幂等键重试可继续挂靠。
    - 从容器取回的 tar 在解包前逐条检查：只允许普通文件、目录和符号链接，FIFO、设备、硬链接、带 `..` 或绝对路径的条目、尺寸字段异常的头一律拒绝（403 / 502），不会落到宿主磁盘。
    - 注意：挂 docker socket 等于让 `proxy-tech` 拥有宿主机 docker 的完全控制权，请只在专用主机上启用。
 5. 出站网络：`tech-egress` / `finance-egress` 两个出口网络分别只给各域的 relay / proxy 使用，两域之间互不可达；网关、控制台端口默认只绑 `127.0.0.1`（`GATEWAY_BIND` / `CONSOLE_BIND`）。
@@ -64,6 +67,7 @@ node scripts/init-intranet-env.mjs
   node scripts/backup-sqlite.mjs --data ./data --out ./backups/daily
   ```
   备份目录权限 `700`、文件 `600`；找不到任何库时退出码 2，任一库失败时退出码 3。
+- 审批转发持久化首次 requestId 与决定；过期后同一决定的重试不再签发新 ApprovalProof，只查询宿主已持久化的结果。宿主返回 OUTBOX_EXPIRED 时网关同步 EXPIRED 并返回 410。升级前已有 forwarded_request_id、但没有首次决定记录的旧行拒绝自动重试（409 DECISION_MISMATCH），需管理员核对宿主记录后处理，不推测旧决定。
 - 沙箱候选提交的引用 `refs/ll-sandbox/*` 目前不会自动回收（只有通过围栏和检查的结果才会写）。定期在 `SANDBOX_REPO_HOST_DIR` 仓库里手工清理，例如删除 14 天前的：
   ```bash
   cd <SANDBOX_REPO_HOST_DIR>

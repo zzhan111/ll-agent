@@ -37,7 +37,7 @@ export class Vault {
 }
 
 export class ToolError extends Error {
-  constructor(public code: string, message: string, public status = 400) {
+  constructor(public code: string, message: string, public status = 400, public retryable = false) {
     super(message);
   }
 }

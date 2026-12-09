@@ -193,6 +193,8 @@ export interface SandboxDriverResult {
 }
 
 export interface SandboxDriver {
+  /** Active/created containers, including survivors of a proxy restart, identified by their persisted names. */
+  activeContainers?(): Promise<string[]>;
   /** Starts the job and collects its result. The container is kept until `cleanup` (so a crash can re-attach). */
   run(input: SandboxRunInput): Promise<SandboxDriverResult>;
   /** Collect the result of a container a previous (crashed) attempt started; null when it no longer exists. */
@@ -373,11 +375,12 @@ export function normalizeTarModes(tar: Buffer): Buffer {
     };
     if (type === "x" || type === "g") {
       // pax records "<len> key=value\n": a path override must be as safe as a header name
-      for (const m of body.toString("utf8").matchAll(/\d+ (path|linkpath)=([^\n]*)\n/g)) if (unsafePath(m[2]!)) refuse(`a pax ${m[1]} outside the workspace (${m[2]})`);
+      for (const m of body.toString("utf8").matchAll(/\d+ (path)=([^\n]*)\n/g)) if (unsafePath(m[2]!)) refuse(`a pax ${m[1]} outside the workspace (${m[2]})`);
       return;
     }
     if (type === "L" || type === "K") {
-      if (unsafePath(cstr(body))) refuse(`a long name outside the workspace (${cstr(body)})`);
+      // K and pax linkpath are symlink targets, not extraction paths; like short linkname, the git fence judges them.
+      if (type === "L" && unsafePath(cstr(body))) refuse(`a long name outside the workspace (${cstr(body)})`);
       return;
     }
     const prefix = cstr(h.subarray(345, 500));
@@ -498,8 +501,8 @@ export function createDockerSandboxDriver(opts: DockerSandboxOptions): SandboxDr
 
   const must = async (cmd: string, args: string[], o: ExecOptions = {}) => {
     const r = await exec(cmd, args, o);
-    if (r.timedOut) throw new ToolError("SANDBOX_TIMEOUT", `${cmd} ${args[0]} timed out`, 504);
-    if (r.code !== 0) throw new ToolError("SANDBOX_HOST_ERROR", `${cmd} ${args[0]} failed (${r.code}): ${r.stderr.slice(0, 300)}`, 502);
+    if (r.timedOut) throw new ToolError("SANDBOX_TIMEOUT", `${cmd} ${args[0]} timed out`, 504, cmd === "docker");
+    if (r.code !== 0) throw new ToolError("SANDBOX_HOST_ERROR", `${cmd} ${args[0]} failed (${r.code}): ${r.stderr.slice(0, 300)}`, 502, cmd === "docker");
     return r;
   };
   /** Host-side git: fixed repo, no hooks, no user excludes, literal paths, never trusts repo ownership checks. */
@@ -535,7 +538,7 @@ export function createDockerSandboxDriver(opts: DockerSandboxOptions): SandboxDr
       await exec("docker", ["kill", id]).catch(() => null);
       throw new ToolError("SANDBOX_TIMEOUT", `sandbox container ${id} did not finish in ${timeoutMs}ms`, 504);
     }
-    if (waited.code !== 0) throw new ToolError("SANDBOX_HOST_ERROR", `docker wait ${id} failed (${waited.code}): ${waited.stderr.slice(0, 300)}`, 502);
+    if (waited.code !== 0) throw new ToolError("SANDBOX_HOST_ERROR", `docker wait ${id} failed (${waited.code}): ${waited.stderr.slice(0, 300)}`, 502, true);
     const exitCode = Number(waited.stdout.trim());
     const logs = await must("docker", ["logs", id], { maxBytes: 16 * 1024 * 1024 });
     if (exitCode !== 0) throw new ToolError("SANDBOX_FAILED", `sandbox exited with code ${exitCode}`, 502);
@@ -599,6 +602,13 @@ export function createDockerSandboxDriver(opts: DockerSandboxOptions): SandboxDr
   }
 
   return {
+    async activeContainers() {
+      const r = await must("docker", ["ps", "-a", "--filter", "label=ll.sandbox=1", "--format", "{{.Names}} {{.State}}"]);
+      return r.stdout.trim().split("\n").filter(Boolean).flatMap((line) => {
+        const [name, state] = line.trim().split(/\s+/);
+        return state === "exited" || state === "dead" ? [] : [name!];
+      });
+    },
     async run(input) {
       const id = input.containerId;
       assertZeroSecretSandboxEnv(input.env);
@@ -633,7 +643,7 @@ export function createDockerSandboxDriver(opts: DockerSandboxOptions): SandboxDr
       if (inspect.code !== 0) {
         // Only a container that is really gone means "relaunch"; a daemon hiccup must not kill a running sandbox.
         if (!/no such (object|container)/i.test(inspect.stderr))
-          throw new ToolError("SANDBOX_HOST_ERROR", `docker inspect ${containerId} failed (${inspect.code}): ${inspect.stderr.slice(0, 300)}`, 502);
+          throw new ToolError("SANDBOX_HOST_ERROR", `docker inspect ${containerId} failed (${inspect.code}): ${inspect.stderr.slice(0, 300)}`, 502, true);
         await cleanup(containerId);
         return null;
       }
@@ -670,7 +680,7 @@ export class SandboxRunner {
   /** Containers running at once. Default 1: sandboxes share the ll-sandbox bridge (ICC must stay on for the LLM
    * relay), so a single slot is what keeps one sandbox from reaching another. */
   private readonly maxConcurrent: number;
-  private running = 0;
+  private readonly activeIds = new Set<string>();
   private readonly waiting: Array<() => void> = [];
 
   constructor(
@@ -684,20 +694,27 @@ export class SandboxRunner {
       maxConcurrent?: number;
     },
   ) {
-    this.maxConcurrent = Math.max(1, opts.maxConcurrent ?? 1);
+    this.maxConcurrent = opts.maxConcurrent ?? 1;
+    if (!Number.isSafeInteger(this.maxConcurrent) || this.maxConcurrent < 1)
+      throw new Error("SANDBOX_MAX_CONCURRENT must be a positive integer");
     this.llmProxyUrl = assertInferenceOnlyUrl(opts.llmProxyUrl ?? "http://127.0.0.1:3425/v1", opts.llmAllowedHosts);
     this.driver = opts.driver ?? createFixtureSandboxDriver();
     this.clock = opts.clock ?? Date.now;
     this.log = opts.log ?? ((m) => console.error(m));
   }
 
-  private async withSlot<T>(fn: () => Promise<T>): Promise<T> {
-    while (this.running >= this.maxConcurrent) await new Promise<void>((r) => this.waiting.push(r));
-    this.running++;
+  async initialize() {
+    const active = await this.driver.activeContainers?.() ?? [];
+    if (active.length) this.log(`[sandbox] ${active.length} surviving container(s) reserve capacity: ${active.join(", ")}`);
+  }
+
+  private async withSlot<T>(containerId: string, fn: () => Promise<T>): Promise<T> {
+    while (this.activeIds.size >= this.maxConcurrent) await new Promise<void>((r) => this.waiting.push(r));
+    this.activeIds.add(containerId);
     try {
       return await fn();
     } finally {
-      this.running--;
+      this.activeIds.delete(containerId);
       this.waiting.shift()?.();
     }
   }
@@ -742,7 +759,14 @@ export class SandboxRunner {
       let res: SandboxDriverResult | null = null;
       try {
         let reattached = false;
-        res = await this.withSlot(async () => {
+        res = await this.withSlot(containerId, async () => {
+          // Re-read the daemon before each attempt, not just at startup: a prior transient failure may have
+          // released its in-memory slot while its container kept running. Never delete that survivor.
+          const active = await this.driver.activeContainers?.() ?? [];
+          const others = new Set([...this.activeIds, ...active]);
+          others.delete(containerId);
+          if (others.size >= this.maxConcurrent)
+            throw new ToolError("SANDBOX_BUSY", "surviving sandbox containers occupy all slots; retry after they finish", 429, true);
           const again = recovering && this.driver.reattach ? await this.driver.reattach(containerId, runInput) : null;
           reattached = !!again;
           if (again) return again;
@@ -770,7 +794,7 @@ export class SandboxRunner {
         return { ...res, reattached, launchCount: db.getSandboxJob(input.idemKey)!.launch_count };
       } catch (e) {
         const te = toolErrorOf(e);
-        db.failRunningSandboxJob(input.idemKey, errJson(te), this.clock());
+        if (!te.retryable) db.failRunningSandboxJob(input.idemKey, errJson(te), this.clock());
         throw te;
       } finally {
         this.inflight.delete(input.idemKey);

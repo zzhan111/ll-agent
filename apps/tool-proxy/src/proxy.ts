@@ -156,6 +156,7 @@ export function createProxyApp(cfg: ProxyConfig) {
 
     let status = 200;
     let payload: any;
+    let retryable = false;
     try {
       const result = await tool.handler(args, {
         domain: cfg.domain,
@@ -174,6 +175,7 @@ export function createProxyApp(cfg: ProxyConfig) {
     } catch (e) {
       if (e instanceof ToolError) {
         status = e.status;
+        retryable = e.retryable;
         payload = { ok: false, error: { code: e.code, message: e.message } };
       } else {
         // Unexpected: outcome unknown. Do NOT cache; leave IN_FLIGHT so a retry re-checks after the timeout.
@@ -188,7 +190,9 @@ export function createProxyApp(cfg: ProxyConfig) {
       status = 500;
       text = JSON.stringify({ ok: false, error: { code: "SECRET_LEAK_BLOCKED", message: "response contained a vault secret" } });
     }
-    if (key) {
+    // A reentrant sandbox can retry immediately. Keep the request fingerprint but never cache a daemon
+    // outage or occupied orphan slot as a terminal result.
+    if (key && !retryable) {
       cfg.db.db.prepare("UPDATE idem SET status=?, http_status=?, response=?, finished_at=? WHERE key=?")
         .run(status === 200 ? "DONE" : "ERROR", status, text, now(), key);
     }
