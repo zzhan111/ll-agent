@@ -356,8 +356,9 @@ export function createGatewayRuntime(cfg: GatewayConfig) {
       const payload: Record<string, unknown> = { outboxId: row.outboxId, decision, actor: a.actor };
       if (a.note != null && a.note !== "") payload.note = a.note;
       if (typeof a.resume === "boolean") payload.resume = a.resume;
-      // After expiry this is a receipt query only. Even an untrusted/slow-clock host gets no new authority.
-      if (decision === "APPROVED" && !expired) {
+      // Only a live PENDING approval may receive an execution proof; expired retries and already-decided
+      // approvals get no new authority even if the host is compromised or behind on time.
+      if (decision === "APPROVED" && !expired && row.status === "PENDING") {
         const rawSha = row.args && typeof row.args === "object" ? (row.args as Record<string, unknown>).candidateSha : undefined;
         const artifactHash = typeof rawSha === "string" && rawSha.length > 0 ? rawSha : undefined;
         payload.proof = approvalProof(
@@ -367,7 +368,7 @@ export function createGatewayRuntime(cfg: GatewayConfig) {
         );
       }
 
-      db.markDecisionForwarded(row.outboxId, requestId, decision);
+      if (row.status === "PENDING") db.markDecisionForwarded(row.outboxId, requestId, decision);
       const h = await postHostEvent(row.domain, row.taskId, { requestId, source, type: "outbox.decision", payload });
       if (h.status >= 500) return hostFailure(h);
       const hb = h.body && typeof h.body === "object" ? h.body : {};
@@ -376,14 +377,27 @@ export function createGatewayRuntime(cfg: GatewayConfig) {
         db.expireApproval(row.outboxId, now());
         return { status: 410, body };
       }
+      if (hb.ok === false && hb.error === "MISSING_APPROVAL_PROOF" && expired) {
+        db.expireApproval(row.outboxId, now());
+        return { status: 409, body };
+      }
       if (h.status >= 400) return { status: h.status, body };
       // e.g. OUTBOX_ALREADY_APPROVED: the kernel is authoritative, leave our row as is.
       if (hb.ok === false) return { status: 409, body };
 
+      // The domain host is untrusted: refuse to persist if its receipt names another outbox or contradicts
+      // the decision this gateway forwarded.
+      if (hb.outboxId != null && hb.outboxId !== row.outboxId) {
+        log(`[gateway] host returned mismatched outboxId for ${row.outboxId}: got ${String(hb.outboxId)}`);
+        return { status: 502, body: { ...body, ok: false, error: "OUTBOX_MISMATCH", outboxId: row.outboxId, hostOutboxId: hb.outboxId } };
+      }
       const receipt = hb.decisionStatus ?? hb.status;
-      const acceptedDecision = receipt === "APPROVED" || receipt === "REJECTED" ? receipt : decision;
-      const card = renderDingTalkApprovalCard({ ...row, ...(row.machine ?? NO_MACHINE_FACTS), status: acceptedDecision, decidedBy: a.actor, decisionNote: a.note ?? null });
-      if (db.decideApproval(row.outboxId, { status: acceptedDecision, by: a.actor, note: a.note ?? null, at: now(), card }, { evenIfExpired: retryOfForwarded })) {
+      if ((receipt === "APPROVED" || receipt === "REJECTED") && receipt !== decision) {
+        log(`[gateway] host returned conflicting decision for ${row.outboxId}: sent ${decision}, got ${receipt}`);
+        return { status: 502, body: { ...body, ok: false, error: "DECISION_MISMATCH", decision, hostDecision: receipt } };
+      }
+      const card = renderDingTalkApprovalCard({ ...row, ...(row.machine ?? NO_MACHINE_FACTS), status: decision, decidedBy: a.actor, decisionNote: a.note ?? null });
+      if (db.decideApproval(row.outboxId, { status: decision, by: a.actor, note: a.note ?? null, at: now(), card }, { evenIfExpired: retryOfForwarded })) {
         db.pushIm({ channel: "dingtalk", kind: "card_update", toUser: APPROVER_BY_DOMAIN[row.domain], payload: card, createdAt: now() });
         if (cfg.cardTransport) {
           // The decision already stands (the kernel has it); a failed card refresh is logged and kept on the row.
@@ -396,7 +410,7 @@ export function createGatewayRuntime(cfg: GatewayConfig) {
           );
         }
       }
-      return { status: 200, body: { ...body, decision: acceptedDecision, approval: db.getApproval(row.outboxId) } };
+      return { status: 200, body: { ...body, decision, approval: db.getApproval(row.outboxId) } };
     });
   }
 

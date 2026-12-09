@@ -470,17 +470,48 @@ describe("inbox lanes, keys and dead letters (R3-B2)", () => {
   });
 });
 
-describe("decision retries across approval expiry (R5-B1)", () => {
-  it("records the host's decision receipt rather than the retried request's action", async () => {
+describe("decision retries across approval expiry (R5-B1, R6-M2, R6-M3, R6-S2)", () => {
+  it.each([
+    ["reject", { ok: true, outboxId: "ob-receipt", decisionStatus: "APPROVED", status: "RUNNING" }, "DECISION_MISMATCH"],
+    ["approve", { ok: true, outboxId: "ob-receipt", decisionStatus: "REJECTED", status: "SLEEPING" }, "DECISION_MISMATCH"],
+    ["approve", { ok: true, outboxId: "ob-other", decisionStatus: "APPROVED", status: "RUNNING" }, "OUTBOX_MISMATCH"],
+  ])("refuses to persist when untrusted host contradicts %s with %j (R6-M2)", async (action, hostBody, expectedError) => {
+    const updatedCards: any[] = [];
     const { runtime, db } = setupRuntime({
       approvers: { finance: ["lead"] },
-      fetch: (async () => json({ ok: true, duplicate: true, decisionStatus: "REJECTED", status: "SLEEPING" })) as typeof fetch,
+      log: () => {},
+      cardTransport: { deliverCard: async () => ({ cardRef: "c" }), updateCard: async (card) => { updatedCards.push(card); } },
+      fetch: (async () => json(hostBody)) as typeof fetch,
     });
     try {
       db.insertApproval({ outboxId: "ob-receipt", domain: "finance", taskId: "ap-1", tool: "send_vendor_email", args: {}, summary: "", card: {}, createdAt: 1 });
-      const result = await runtime.handleDingTalkStreamCard({ outTrackId: "ob-receipt", userId: "lead", callbackId: "receipt", content: { params: { action: "approve" } } }, "f1");
-      expect(result).toMatchObject({ status: 200, body: { decision: "REJECTED" } });
-      expect(db.getApproval("ob-receipt")!.status).toBe("REJECTED");
+      const result = await runtime.handleDingTalkStreamCard({ outTrackId: "ob-receipt", userId: "lead", callbackId: `cb-${action}-${expectedError}`, content: { params: { action } } }, "f1");
+      expect(result).toMatchObject({ status: 502, body: { ok: false, error: expectedError } });
+      expect(db.getApproval("ob-receipt")!.status).toBe("PENDING");
+      expect(updatedCards).toHaveLength(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  it.each(["REJECTED", "APPROVED"] as const)("never signs a new ApprovalProof for an already %s approval within its expiry window (R6-M3)", async (priorStatus) => {
+    const sent: any[] = [];
+    const { runtime, db } = setupRuntime({
+      approvers: { finance: ["lead"] },
+      clock: () => 1500,
+      fetch: (async (_u, init) => {
+        sent.push(JSON.parse(String(init?.body)));
+        return json({ ok: false, error: `OUTBOX_ALREADY_${priorStatus}` });
+      }) as typeof fetch,
+    });
+    try {
+      db.insertApproval({ outboxId: "ob-done", domain: "finance", taskId: "ap-1", tool: "send_vendor_email", args: {}, summary: "", card: {}, createdAt: 1000, expiresAt: 5000 });
+      db.decideApproval("ob-done", { status: priorStatus, by: "lead", note: null, at: 1200, card: {} });
+      const result = await runtime.handleDingTalkStreamCard({ outTrackId: "ob-done", userId: "lead", callbackId: `fresh-${priorStatus}`, content: { params: { action: "approve" } } }, "f1");
+      expect(result).toMatchObject({ status: 409, body: { ok: false, error: `OUTBOX_ALREADY_${priorStatus}` } });
+      expect(sent).toHaveLength(1);
+      expect(sent[0].payload).not.toHaveProperty("proof");
+      expect(db.getApproval("ob-done")!.status).toBe(priorStatus);
     } finally {
       db.close();
     }
@@ -532,6 +563,7 @@ describe("decision retries across approval expiry (R5-B1)", () => {
         expect(kernel.store.getOutbox("ob-x")!.status).toBe("EXPIRED");
       } else if (scenario === "slow-host") {
         expect(result).toMatchObject({ status: 409, body: { error: "MISSING_APPROVAL_PROOF" } });
+        expect(db.getApproval("ob-x")!.status).toBe("EXPIRED");
         expect(kernel.store.getOutbox("ob-x")!.status).toBe("PENDING");
       } else {
         const status = action === "approve" ? "APPROVED" : "REJECTED";
