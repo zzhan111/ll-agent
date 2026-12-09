@@ -1,4 +1,4 @@
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 
 export const DEFAULT_SIGNATURE_MAX_SKEW_MS = 5 * 60_000;
 
@@ -14,6 +14,26 @@ function safeEqualStr(a: string, b: string): boolean {
   const ba = Buffer.from(a, "utf8");
   const bb = Buffer.from(b, "utf8");
   return ba.length === bb.length && timingSafeEqual(ba, bb);
+}
+
+const digest = (s: string) => createHash("sha256").update(s, "utf8").digest();
+
+/** Constant-time bearer-token comparison (hashing first makes it independent of length). Empty never matches. */
+export function tokenEquals(given: string, expected: string | undefined): boolean {
+  return !!given && !!expected && timingSafeEqual(digest(given), digest(expected));
+}
+
+/**
+ * Constant-time lookup of a bearer token in a token -> value table. Compares against every entry (no early exit)
+ * and never touches the prototype chain, so "toString" / "constructor" / "__proto__" are just wrong tokens.
+ */
+export function lookupToken<T>(table: Iterable<[string, T]> | Record<string, T> | undefined, given: string): T | undefined {
+  if (!table || !given) return undefined;
+  const entries: Iterable<[string, T]> = Symbol.iterator in Object(table) ? (table as Iterable<[string, T]>) : Object.entries(table);
+  const g = digest(given);
+  let hit: T | undefined;
+  for (const [tok, v] of entries) if (tok && timingSafeEqual(g, digest(tok)) && hit === undefined) hit = v;
+  return hit;
 }
 
 function parseTimestampMs(raw: string, unit: "ms" | "sec_or_ms"): number | null {

@@ -1,5 +1,5 @@
 import {
-  createGatewayApp,
+  createGatewayRuntime,
   GatewayDb,
   signDingTalkPayload,
   signSentryPayload,
@@ -73,6 +73,8 @@ export function setup(over: Partial<GatewayConfig> = {}) {
   const db = new GatewayDb(":memory:");
   const hosts = { tech: new FakeHost("tech"), finance: new FakeHost("finance") };
   const calls: Call[] = [];
+  /** `${taskId}/${sha}` -> what proxy-tech's sandbox_jobs would report */
+  const sandbox = new Map<string, { changedFiles: string[]; checks: { summary: string; rounds: number }; baseSha: string }>();
   const timer = { down: false, clock: { ok: true, now: 1_700_000_000_000, realNow: 1_699_000_000_000, offsetMs: 3_600_000 } };
   let t = Date.now();
   const clock = { now: () => t, advance: (ms: number) => (t += ms) };
@@ -92,12 +94,18 @@ export function setup(over: Partial<GatewayConfig> = {}) {
       if (url.pathname === "/admin/advance") return json({ ok: true, clock: timer.clock, fired: [], got: body });
       if (url.pathname === "/admin/clock/reset") return json({ ok: true, now: 1, offsetMs: 0 });
     }
+    if ((origin === URLS.proxyTech || origin === URLS.proxyFinance) && url.pathname.startsWith("/v1/_sandbox/")) {
+      if (headers.authorization !== `Bearer ${TOKENS.admin}`) return json({ ok: false }, 401);
+      const [, , , taskId, sha] = url.pathname.split("/");
+      const ev = sandbox.get(`${decodeURIComponent(taskId!)}/${decodeURIComponent(sha!)}`);
+      return ev ? json({ ok: true, ...ev }) : json({ ok: false }, 404);
+    }
     if (origin === URLS.proxyTech || origin === URLS.proxyFinance)
       return headers.authorization === `Bearer ${TOKENS.admin}` ? json({ domain: origin === URLS.proxyTech ? "tech" : "finance", effects: [], calls: [] }) : json({ ok: false }, 401);
     throw new TypeError(`unexpected fetch ${input}`);
   }) as typeof fetch;
 
-  const app = createGatewayApp({
+  const runtime = createGatewayRuntime({
     db,
     hosts: { tech: { url: URLS.tech }, finance: { url: URLS.finance + "/" } },
     fetch: fakeFetch,
@@ -112,9 +120,11 @@ export function setup(over: Partial<GatewayConfig> = {}) {
       dingtalk: TOKENS.dingtalkCallback,
       wecom: TOKENS.wecomCallback,
     },
+    approvers: { tech: ["manager-1", "lisi"], finance: ["manager-1", "lisi"] },
     clock: () => (t += 1),
     ...over,
   });
+  const app = runtime.app;
 
   const signHeaders = (path: string, raw: string): Record<string, string> => {
     if (path.startsWith("/webhooks/sentry")) return signSentryPayload(TOKENS.sentryWebhook, raw, Math.floor(t / 1000));
@@ -155,5 +165,5 @@ export function setup(over: Partial<GatewayConfig> = {}) {
     });
   };
 
-  return { app, db, hosts, calls, timer, clock, post, internal, api, hostEvents, pushApproval };
+  return { app, runtime, db, hosts, calls, timer, clock, post, internal, api, hostEvents, pushApproval, sandbox };
 }

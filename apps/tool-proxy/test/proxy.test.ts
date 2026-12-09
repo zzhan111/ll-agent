@@ -46,6 +46,17 @@ describe("auth & RBAC", () => {
     expect(r.status).toBe(401);
     expect(db.callLog().at(-1).outcome).toBe("UNAUTHENTICATED");
   });
+  it("prototype member names are not tokens (R3-B1)", async () => {
+    const { call, db, app } = setup("finance");
+    for (const tok of ["toString", "constructor", "__proto__", "valueOf", "hasOwnProperty"]) {
+      const r = await call("lookup_vendor", { vendor: "x" }, {}, tok);
+      expect(r.status, tok).toBe(401);
+      expect(db.callLog().at(-1).outcome).toBe("UNAUTHENTICATED");
+      for (const path of ["/v1/_world", "/v1/_sandbox/t1/abc"])
+        expect((await app.request(path, { headers: { authorization: `Bearer ${tok}` } })).status, `${path} ${tok}`).toBe(401);
+    }
+    expect((await app.request("/v1/_world", { headers: { authorization: "Bearer adm" } })).status).toBe(200);
+  });
   it("per-caller allowlist: forbidden tool -> 403", async () => {
     const { call } = setup("tech");
     expect((await call("repo_search", { query: "discount" }, {}, "limited")).status).toBe(200);

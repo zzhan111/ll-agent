@@ -1,3 +1,4 @@
+import { createHash, timingSafeEqual } from "node:crypto";
 import { Hono } from "hono";
 import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
@@ -91,7 +92,9 @@ export function createHost(cfg: HostConfig) {
       try {
         const r = await k.handle(ev);
         const t = k.store.getTask();
-        return { status: 200 as const, body: { ...r, status: t.status, waitOn: t.waitOn } };
+        // Keep the kernel's durable decision receipt separate from the task's current execution state.
+        const decisionStatus = ev.type === "outbox.decision" ? r.status : undefined;
+        return { status: 200 as const, body: { ...r, decisionStatus, status: t.status, waitOn: t.waitOn } };
       } catch (e) {
         log(`[host:${cfg.domain}] task ${taskId} agent error: ${(e as Error).message}`);
         return { status: 502 as const, body: { ok: false, error: "AGENT_ERROR", message: (e as Error).message } };
@@ -125,7 +128,7 @@ export function createHost(cfg: HostConfig) {
   app.get("/health", (c) => c.json({ ok: true, domain: cfg.domain }));
   app.use("*", async (c, next) => {
     if (c.req.path === "/health") return next();
-    if (c.req.header("authorization") !== `Bearer ${cfg.internalToken}`) return c.json({ ok: false, error: "unauthorized" }, 401);
+    if (!bearerMatches(c.req.header("authorization"), cfg.internalToken)) return c.json({ ok: false, error: "unauthorized" }, 401);
     return next();
   });
 
@@ -170,4 +173,10 @@ export function createHost(cfg: HostConfig) {
   });
 
   return { app, recoverAll, deliverTo };
+}
+
+/** Constant-time `Authorization: Bearer <token>` check. */
+function bearerMatches(header: string | undefined, token: string): boolean {
+  const h = (s: string) => createHash("sha256").update(s).digest();
+  return !!token && timingSafeEqual(h(header ?? ""), h(`Bearer ${token}`));
 }

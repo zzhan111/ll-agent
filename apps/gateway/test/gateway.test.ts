@@ -338,7 +338,7 @@ describe("decision flow", () => {
     expect(hostEvents()).toHaveLength(2);
   });
 
-  it("console decision: actor/note/resume passthrough, source console, generated requestId", async () => {
+  it("console decision: note/resume passthrough, actor pinned to console, generated requestId", async () => {
     const { pushApproval, api, hostEvents } = setup();
     await pushApproval();
     const r = await api("/api/approvals/ob-1/decision", { action: "reject", note: "改为先发询价", resume: false, actor: "ops@console" });
@@ -346,7 +346,7 @@ describe("decision flow", () => {
     const c = hostEvents()[0]!;
     expect(c.body.source).toBe("console");
     expect(c.body.requestId).toMatch(/^[0-9a-f-]{36}$/);
-    expect(c.body.payload).toEqual({ outboxId: "ob-1", decision: "REJECTED", actor: "ops@console", note: "改为先发询价", resume: false });
+    expect(c.body.payload).toEqual({ outboxId: "ob-1", decision: "REJECTED", actor: "console", note: "改为先发询价", resume: false });
     expect((await api("/api/approvals/ob-1/decision", { action: "maybe" })).status).toBe(400);
   });
 

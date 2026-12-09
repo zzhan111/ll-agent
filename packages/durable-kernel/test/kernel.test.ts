@@ -1,5 +1,6 @@
 import Database from "better-sqlite3";
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { Kernel, StaleEpochError, ToolRegistry, taskPath } from "../src/index.js";
 import { build, execCount } from "./fixtures/scenario.js";
@@ -280,7 +281,7 @@ describe("storage guarantees", () => {
   });
 
   it("one task = one file under data/<domain>/; ids cannot escape the directory", () => {
-    expect(taskPath("/d", "finance", "abc_1")).toBe("/d/finance/abc_1.sqlite");
+    expect(taskPath("/d", "finance", "abc_1")).toBe(join("/d", "finance", "abc_1.sqlite"));
     expect(() => taskPath("/d", "tech", "../x")).toThrow();
     expect(() => taskPath("/d", "../tech", "x")).toThrow();
     const o = opts();

@@ -1,7 +1,11 @@
-import { createHash } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 import { Hono } from "hono";
 import { canonicalJson, parseApprovalProofExpiry, verifyApprovalProof } from "@ll/durable-kernel";
 import { FINANCE_FORBIDDEN_TAGS, TOOLS_BY_DOMAIN, type Domain, type ProxyTool, type TimerClient } from "./tools.js";
+import type { DingTalkOutboundSender } from "./dingtalk-outbound.js";
+import type { FinanceLedger } from "./finance-ledger.js";
+import type { GiteeAdapter } from "./gitee.js";
+import type { SandboxRunner } from "./sandbox.js";
 import { ToolError, Vault } from "./vault.js";
 import { ProxyDb } from "./world.js";
 
@@ -9,6 +13,20 @@ export interface Caller {
   name: string;
   /** Optional per-caller allowlist (RBAC). Omit = every tool of this proxy's domain. */
   allow?: string[];
+}
+
+const digest = (s: string) => createHash("sha256").update(s, "utf8").digest();
+/** Constant-time token comparison; empty never matches. */
+const tokenEquals = (given: string, expected: string | undefined) =>
+  !!given && !!expected && timingSafeEqual(digest(given), digest(expected));
+/**
+ * Constant-time caller lookup over own entries only: "toString", "constructor" or "__proto__" are just wrong
+ * tokens, never Object.prototype members.
+ */
+function findCaller(callers: Record<string, Caller>, token: string): Caller | undefined {
+  let hit: Caller | undefined;
+  for (const [tok, caller] of Object.entries(callers)) if (tokenEquals(token, tok) && !hit) hit = caller;
+  return hit;
 }
 
 export interface ProxyConfig {
@@ -25,6 +43,10 @@ export interface ProxyConfig {
   /** An IN_FLIGHT record older than this is treated as a dead attempt and re-executed. */
   inflightTimeoutMs?: number;
   extraTools?: ProxyTool[];
+  sandbox?: SandboxRunner;
+  gitee?: GiteeAdapter;
+  financeLedger?: FinanceLedger;
+  dingtalkSender?: DingTalkOutboundSender;
 }
 
 const sha = (v: unknown) => createHash("sha256").update(canonicalJson(v)).digest("hex");
@@ -44,14 +66,14 @@ export function createProxyApp(cfg: ProxyConfig) {
   const app = new Hono();
   const err = (c: any, status: number, code: string, message: string, extra: Record<string, string> = {}) =>
     c.json({ ok: false, error: { code, message } }, status, extra);
-  const bearer = (c: any) => (c.req.header("authorization") ?? "").replace(/^Bearer\s+/i, "");
+  const bearer = (c: any) => /^Bearer\s+(.+)$/i.exec(c.req.header("authorization") ?? "")?.[1] ?? ""; // a bare token is not a bearer token
 
   app.get("/health", (c) => c.json({ ok: true, domain: cfg.domain }));
 
   app.post("/v1/tools/:name", async (c) => {
     const name = c.req.param("name");
     const token = bearer(c);
-    const caller = cfg.callers[token];
+    const caller = findCaller(cfg.callers, token);
     const taskId = c.req.header("x-task-id") ?? "";
     if (!caller) {
       const m = /^llht_(tech|finance)_/.exec(token);
@@ -114,8 +136,11 @@ export function createProxyApp(cfg: ProxyConfig) {
         }
         if (row.args_hash !== argsHash || row.tool !== name) return { kind: "mismatch" as const };
         if (row.status !== "IN_FLIGHT") return { kind: "replay" as const, row };
+        // Reentrant tools dedupe on the key themselves (sandbox_jobs), so a concurrent call joins that.
+        if (tool.reentrant) return { kind: "run" as const };
         if (t - row.started_at > inflightTimeout) {
-          // dead attempt; re-execute — downstream dedupes on the same key (world_effects.idem_key UNIQUE)
+          // dead attempt; re-execute — fixture writes dedupe on world_effects.idem_key, live external writes
+          // go through externalOnce (replay or 409 OUTCOME_UNKNOWN, never a blind second send)
           cfg.db.db.prepare("UPDATE idem SET started_at=? WHERE key=?").run(t, key);
           return { kind: "run" as const };
         }
@@ -131,15 +156,27 @@ export function createProxyApp(cfg: ProxyConfig) {
 
     let status = 200;
     let payload: any;
+    let retryable = false;
     try {
       const result = await tool.handler(args, {
-        domain: cfg.domain, vault, world: cfg.db, now: now(), taskId, idempotencyKey: key, timers: cfg.timers,
+        domain: cfg.domain,
+        vault,
+        world: cfg.db,
+        now: now(),
+        taskId,
+        idempotencyKey: key,
+        timers: cfg.timers,
+        sandbox: cfg.sandbox,
+        gitee: cfg.gitee,
+        financeLedger: cfg.financeLedger,
+        dingtalkSender: cfg.dingtalkSender,
       });
       payload = { ok: true, result };
     } catch (e) {
       if (e instanceof ToolError) {
         status = e.status;
-        payload = { ok: false, error: { code: e.code, message: e.message } };
+        retryable = e.retryable;
+        payload = { ok: false, error: { code: e.code, message: e.message, ...(e.retryable ? { retryable: true } : {}) } };
       } else {
         // Unexpected: outcome unknown. Do NOT cache; leave IN_FLIGHT so a retry re-checks after the timeout.
         cfg.db.log(now(), caller.name, name, taskId, "CRASH", String((e as Error)?.message));
@@ -153,7 +190,9 @@ export function createProxyApp(cfg: ProxyConfig) {
       status = 500;
       text = JSON.stringify({ ok: false, error: { code: "SECRET_LEAK_BLOCKED", message: "response contained a vault secret" } });
     }
-    if (key) {
+    // A reentrant sandbox can retry immediately. Keep the request fingerprint but never cache a daemon
+    // outage or occupied orphan slot as a terminal result.
+    if (key && !retryable) {
       cfg.db.db.prepare("UPDATE idem SET status=?, http_status=?, response=?, finished_at=? WHERE key=?")
         .run(status === 200 ? "DONE" : "ERROR", status, text, now(), key);
     }
@@ -163,8 +202,16 @@ export function createProxyApp(cfg: ProxyConfig) {
 
   // Console-only introspection of the mock outside world.
   app.get("/v1/_world", (c) => {
-    if (!cfg.adminToken || bearer(c) !== cfg.adminToken) return err(c, 401, "UNAUTHENTICATED", "admin token required");
-    return c.json({ domain: cfg.domain, effects: cfg.db.world(), calls: cfg.db.callLog().slice(-100) });
+    if (!tokenEquals(bearer(c), cfg.adminToken)) return err(c, 401, "UNAUTHENTICATED", "admin token required");
+    const taskId = c.req.query("taskId") || undefined;
+    return c.json({ domain: cfg.domain, effects: cfg.db.world(taskId), calls: taskId ? [] : cfg.db.callLog().slice(-100) });
+  });
+
+  // Gateway-only: the host-verified sandbox result behind an approval card (changed files, checks), never LLM text.
+  app.get("/v1/_sandbox/:taskId/:sha", (c) => {
+    if (!tokenEquals(bearer(c), cfg.adminToken)) return err(c, 401, "UNAUTHENTICATED", "admin token required");
+    const ev = cfg.db.sandboxEvidence(c.req.param("taskId"), c.req.param("sha"));
+    return ev ? c.json({ ok: true, ...ev }) : err(c, 404, "NOT_FOUND", "no finished sandbox job for this task and sha");
   });
 
   return app;

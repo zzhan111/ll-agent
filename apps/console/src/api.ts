@@ -47,7 +47,23 @@ export const GATEWAY_URL = assertAllowedGatewayOrigin(
   import.meta.env?.VITE_GATEWAY_URL ?? "http://127.0.0.1:4000",
   parseAllowedGatewayOrigins(import.meta.env?.VITE_ALLOWED_GATEWAY_ORIGINS),
 );
-const TOKEN = import.meta.env?.VITE_CONSOLE_TOKEN ?? "dev-console-token";
+/**
+ * The console token is entered by the operator at sign-in and kept in sessionStorage for this tab only.
+ * Nothing is baked into the build; only `vite dev` falls back to the local dev token for convenience.
+ */
+const TOKEN_KEY = "ll.consoleToken";
+const DEV_TOKEN = import.meta.env?.DEV ? "dev-console-token" : null;
+const storage = (): Storage | null => (typeof sessionStorage !== "undefined" ? sessionStorage : null);
+export function getToken(): string | null {
+  return storage()?.getItem(TOKEN_KEY) ?? DEV_TOKEN;
+}
+export function setToken(token: string) {
+  storage()?.setItem(TOKEN_KEY, token.trim());
+}
+export function clearToken() {
+  storage()?.removeItem(TOKEN_KEY);
+}
+/** The gateway decides the actor from the token; this is only sent for older gateways and is ignored. */
 export const ACTOR = "console:operator";
 
 export class ApiError extends Error {
@@ -76,7 +92,9 @@ export function newRequestId(): string {
 }
 
 async function request<T>(method: "GET" | "POST", path: string, body?: Record<string, unknown>): Promise<T> {
-  const headers: Record<string, string> = { authorization: `Bearer ${TOKEN}` };
+  const token = getToken();
+  if (!token) throw new ApiError("请先登录控制台", 401, path);
+  const headers: Record<string, string> = { authorization: `Bearer ${token}` };
   let payload: string | undefined;
   if (method === "POST") {
     // Every mutating request carries a fresh requestId (header + body) so the gateway can dedupe retries.
@@ -99,6 +117,7 @@ async function request<T>(method: "GET" | "POST", path: string, body?: Record<st
     if (!res.ok) throw new ApiError(`${res.status} ${text.slice(0, 160)}`, res.status, path);
     throw new ApiError("网关返回了非 JSON 响应", res.status, path);
   }
+  if (res.status === 401 && typeof window !== "undefined") window.dispatchEvent(new Event("ll:unauthorized"));
   if (!res.ok) throw new ApiError(errorText(data, `HTTP ${res.status}`), res.status, path);
   // Hosts answer 200 {ok:false,error} for business-level refusals (e.g. TASK_DONE, OUTBOX_ALREADY_*).
   if (method === "POST" && data && data.ok === false) throw new ApiError(errorText(data, "请求被拒绝"), res.status, path);
@@ -117,6 +136,7 @@ export interface DemoResult {
 }
 
 export const api = {
+  session: () => request<{ ok: boolean; operator: string }>("GET", "/api/session"),
   overview: () => request<Overview>("GET", "/api/overview"),
   snapshot: (t: TaskRef) => request<Snapshot>("GET", taskPath(t)),
   approvals: async (status: "PENDING" | "ALL" = "ALL") => {

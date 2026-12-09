@@ -1,11 +1,17 @@
 import { serve } from "@hono/node-server";
 import { deriveDomainHostToken } from "@ll/durable-kernel";
+import { createLiveDingTalkSender } from "./dingtalk-outbound.js";
+import { createFileFinanceLedger } from "./finance-ledger.js";
+import { createLiveGiteeAdapter } from "./gitee.js";
 import { createProxyApp } from "./proxy.js";
+import { createDockerSandboxDriver, SandboxRunner } from "./sandbox.js";
+import { Vault } from "./vault.js";
+import { resolveProxyEnv } from "./config.js";
 import { ProxyDb } from "./world.js";
-import type { Domain } from "./tools.js";
 
-const domain = (process.env.PROXY_DOMAIN ?? "tech") as Domain;
-if (domain !== "tech" && domain !== "finance") throw new Error("PROXY_DOMAIN must be tech|finance");
+const env = process.env;
+const conf = resolveProxyEnv(env);
+const domain = conf.domain;
 const port = Number(process.env.PORT ?? (domain === "tech" ? 4101 : 4102));
 const hostToken =
   process.env.PROXY_HOST_TOKEN ??
@@ -16,12 +22,55 @@ const timerUrl = process.env.TIMER_URL ?? "http://127.0.0.1:4110";
 const internalToken = process.env.INTERNAL_TOKEN ?? "dev-internal-token";
 
 const db = new ProxyDb(process.env.PROXY_DB ?? `./data/proxy-${domain}.sqlite`);
+const vault = Vault.fromEnv(domain, env, { mockFallback: conf.mockFallback });
+
+const csv = (v?: string) => (v ? v.split(",").map((x) => x.trim()).filter(Boolean) : []);
+const sandbox =
+  domain === "tech"
+    ? new SandboxRunner({
+        db,
+        llmProxyUrl: env.SANDBOX_LLM_BASE_URL ?? "http://127.0.0.1:3425/v1",
+        llmAllowedHosts: csv(env.SANDBOX_LLM_ALLOWED_HOSTS),
+        maxConcurrent: env.SANDBOX_MAX_CONCURRENT ? Number(env.SANDBOX_MAX_CONCURRENT) : undefined,
+        driver: conf.sandboxDocker
+          ? createDockerSandboxDriver({
+              image: env.SANDBOX_IMAGE!,
+              repoRoot: env.SANDBOX_REPO_ROOT!,
+              scratchDir: env.SANDBOX_SCRATCH_DIR || undefined,
+              network: env.SANDBOX_NETWORK,
+              user: env.SANDBOX_USER || undefined,
+              memory: env.SANDBOX_MEMORY || undefined,
+              cpus: env.SANDBOX_CPUS || undefined,
+              timeoutMs: env.SANDBOX_TIMEOUT_MS ? Number(env.SANDBOX_TIMEOUT_MS) : undefined,
+            })
+          : undefined,
+      })
+    : undefined;
+
+// Discover surviving containers before accepting work; each attempt rechecks their current capacity.
+await sandbox?.initialize();
+
+const gitee = conf.giteeLive
+  ? createLiveGiteeAdapter({ owner: env.GITEE_OWNER!, repo: env.GITEE_REPO!, apiBase: env.GITEE_API_BASE })
+  : undefined;
+
+const financeLedger = conf.ledgerLive ? createFileFinanceLedger(env.FINANCE_LEDGER_DIR!) : undefined;
+
+const dingtalkSender = conf.dingtalkLive
+  ? createLiveDingTalkSender({ apiBase: env.DINGTALK_API_BASE, robotCode: env.DINGTALK_ROBOT_CODE })
+  : undefined;
+
 const app = createProxyApp({
   domain,
   db,
+  vault,
   callers: { [hostToken]: { name: `host-${domain}` } },
   approvalSecret: process.env.APPROVAL_SECRET ?? "dev-approval-secret",
   adminToken: process.env.ADMIN_TOKEN ?? "dev-admin-token",
+  sandbox,
+  gitee,
+  financeLedger,
+  dingtalkSender,
   timers: {
     async set(t) {
       const r = await fetch(`${timerUrl}/timers`, {
