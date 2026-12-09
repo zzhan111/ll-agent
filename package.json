@@ -8,9 +8,15 @@
     "dev:stack": "node scripts/dev-stack.mjs",
     "dev:stack:ui": "node scripts/dev-stack.mjs --console",
     "smoke": "node scripts/smoke.mjs",
-    "smoke:ui": "node scripts/ui-smoke.mjs"
+    "smoke:ui": "node scripts/ui-smoke.mjs",
+    "check:arch": "node scripts/cockpit/check-arch.mjs",
+    "cockpit": "node scripts/cockpit/build.mjs"
   },
   "engines": {
     "node": ">=20"
+  },
+  "devDependencies": {
+    "dependency-cruiser": "^18.8.0",
+    "typescript": "^5.9.3"
   }
 }

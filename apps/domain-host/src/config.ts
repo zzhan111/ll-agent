@@ -4,7 +4,8 @@
  */
 export const FORBIDDEN_ENV = [
   "APPROVAL_SECRET", "ADMIN_TOKEN", "GIT_TOKEN", "SENTRY_TOKEN", "ERP_API_KEY", "DINGTALK_APP_SECRET",
-  "WECOM_SECRET", "VAULT_TOKEN",
+  "WECOM_SECRET", "VAULT_TOKEN", "SENTRY_WEBHOOK_SECRET", "DINGTALK_CALLBACK_SECRET", "WECOM_CALLBACK_SECRET",
+  "HOST_TOKEN_MASTER_SECRET",
 ];
 
 export function assertNoBusinessSecrets(env: Record<string, string | undefined>): void {

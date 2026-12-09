@@ -26,7 +26,8 @@ Every service takes an injectable `fetch` so tests can wire them in-process.
 - host → gateway: `POST {gateway}/internal/approvals` body `{domain,taskId,outbox:<OutboxRow>}` → `{ok,cardRef}`.
 
 ## Gateway
-Auth: external IM/webhook endpoints are open in the MVP (signature verification is a TODO hook); `/internal/*` needs INTERNAL_TOKEN; `/api/*` needs `Authorization: Bearer $CONSOLE_TOKEN` (CORS enabled for the console).
+Auth: external IM/webhook endpoints verify raw-body HMAC signatures (`SENTRY_WEBHOOK_SECRET`, `DINGTALK_CALLBACK_SECRET`, `WECOM_CALLBACK_SECRET`) with timestamp skew protection and fail closed (`401`) when unconfigured; `/internal/*` needs `INTERNAL_TOKEN`; `/api/*` needs `Authorization: Bearer $CONSOLE_TOKEN` (CORS enabled for the console; console validates `VITE_GATEWAY_URL` against `VITE_ALLOWED_GATEWAY_ORIGINS`).
+Host tokens: `PROXY_HOST_TOKEN` may be configured per proxy or derived via `deriveDomainHostToken(HOST_TOKEN_MASTER_SECRET, domain)` (`llht_<domain>_<hex>`); cross-domain host tokens are rejected (`403 DOMAIN_TOKEN_MISMATCH` / `401`). `HOST_TOKEN_MASTER_SECRET` and webhook secrets are forbidden on `domain-host`.
 Idempotency: every inbound request has a `requestId` (header `x-request-id`, else body field, else adapter-native id e.g. DingTalk `msgId`, Sentry `event_id`).
 Same requestId again ⇒ stored response returned verbatim with `duplicate:true`; the agent is NOT re-triggered. Missing requestId ⇒ 400.
 
@@ -37,8 +38,8 @@ External:
 - `POST /im/dingtalk/card-callback` (`{outTrackId:<outboxId>,userId,content:"{\"cardPrivateData\":{\"params\":{\"action\":\"approve\"|\"reject\",\"note\":\"…\",\"resume\":false}}}"}`; requestId = header or `callbackId`) and
   `POST /im/wecom/card-callback` (`{EventKey:"approve:<outboxId>"|"reject:<outboxId>",FromUserName,TaskId:<requestId>}`) → decision flow below.
 
-Decision flow (shared): look up the approval row by outboxId → forward `outbox.decision` to the right host. For APPROVED mint
-`proof = approvalProof(APPROVAL_SECRET,{domain,taskId,outboxId,tool,args})` (from `@ll/durable-kernel`) using the tool/args stored when the card was pushed.
+Decision flow (shared): look up the approval row by outboxId → reject expired `PENDING` rows (`410 OUTBOX_EXPIRED`) → forward `outbox.decision` to the right host. For APPROVED mint
+short-lived `proof = approvalProof(APPROVAL_SECRET,{domain,taskId,outboxId,tool,args,artifactHash?},{now,ttlMs})` (`v2.<expiresAt>.<hmac>`, default 5 min TTL) using the tool/args stored when the card was pushed.
 REJECTED carries `note` and optional `resume:false`. Update the approval row from the host's response.
 
 Internal:

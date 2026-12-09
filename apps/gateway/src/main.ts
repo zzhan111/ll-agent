@@ -20,5 +20,10 @@ const app = createGatewayApp({
     finance: env.PROXY_FINANCE_URL ?? "http://127.0.0.1:4102",
   },
   adminToken: env.ADMIN_TOKEN ?? "dev-admin-token",
+  externalSecrets: {
+    sentry: env.SENTRY_WEBHOOK_SECRET,
+    dingtalk: env.DINGTALK_CALLBACK_SECRET,
+    wecom: env.WECOM_CALLBACK_SECRET,
+  },
 });
 serve({ fetch: app.fetch, port }, (i) => console.log(`[gateway] listening on :${i.port}`));

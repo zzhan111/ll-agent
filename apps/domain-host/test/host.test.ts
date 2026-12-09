@@ -243,6 +243,8 @@ describe("domain isolation & secrets", () => {
     expect(() => assertNoBusinessSecrets({ ERP_API_KEY: "x" })).toThrow(/ERP_API_KEY/);
     expect(() => assertNoBusinessSecrets({ APPROVAL_SECRET: "x" })).toThrow(/APPROVAL_SECRET/);
     expect(() => assertNoBusinessSecrets({ VAULT_ADDR: "x" })).toThrow(/VAULT_ADDR/);
+    expect(() => assertNoBusinessSecrets({ HOST_TOKEN_MASTER_SECRET: "x" })).toThrow(/HOST_TOKEN_MASTER_SECRET/);
+    expect(() => assertNoBusinessSecrets({ SENTRY_WEBHOOK_SECRET: "x" })).toThrow(/SENTRY_WEBHOOK_SECRET/);
   });
   it("finance toolset has no code-exec tool; tech and finance toolsets are disjoint in write tools", () => {
     const cfg = { proxyUrl: "x", hostToken: "x" };

@@ -15,7 +15,8 @@ export type OutboxStatus =
   | "EXECUTING"
   | "EXECUTED"
   | "FAILED"
-  | "INTERRUPTED";
+  | "INTERRUPTED"
+  | "EXPIRED";
 export type TranscriptKind =
   | "user"
   | "assistant"
@@ -75,6 +76,7 @@ export interface OutboxRow {
   decisionNote: string | null;
   decisionProof: string | null;
   decidedAt: number | null;
+  expiresAt: number | null;
   idempotencyKey: string;
   createdAt: number;
 }

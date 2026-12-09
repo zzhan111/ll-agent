@@ -1,0 +1,414 @@
+{
+  "$comment": "服务拓扑——驾驶舱雷达图的数据源。import 边由 dependency-cruiser 自动得出；HTTP 边 import 扫不到，在这里手工声明，每条边的 evidence 里每个 {file, pattern} 都必须在代码里匹配到（正则），否则 pnpm cockpit 报警并把边标红。package 字段把 import 依赖映射到节点；同一个包部署多个实例时（domain-host、tool-proxy）每个实例一个节点。坐标是 SVG 画布（canvas）上的中心点。 importRoute：到库节点的 import 边折线路径；via：HTTP 边的贝塞尔控制点（仅影响布局）。",
+  "nodes": [
+    {
+      "id": "external",
+      "name": "外部入口（钉钉/企微/Sentry）",
+      "zone": "neutral",
+      "x": 120,
+      "y": 70
+    },
+    {
+      "id": "console",
+      "name": "控制台 console",
+      "package": "apps/console",
+      "zone": "neutral",
+      "x": 120,
+      "y": 300
+    },
+    {
+      "id": "gateway",
+      "name": "网关 gateway",
+      "package": "apps/gateway",
+      "zone": "trusted-secret",
+      "x": 400,
+      "y": 210,
+      "secrets": "APPROVAL_SECRET · ADMIN · CONSOLE token",
+      "importRoute": [
+        [
+          470,
+          245
+        ],
+        [
+          470,
+          546
+        ]
+      ]
+    },
+    {
+      "id": "timer",
+      "name": "定时器 timer-service",
+      "package": "apps/timer-service",
+      "zone": "neutral",
+      "x": 330,
+      "y": 450
+    },
+    {
+      "id": "host-tech",
+      "name": "宿主 · tech",
+      "package": "apps/domain-host",
+      "zone": "untrusted",
+      "x": 660,
+      "y": 80,
+      "domain": "tech",
+      "importRoute": [
+        [
+          758,
+          92
+        ],
+        [
+          805,
+          92
+        ],
+        [
+          805,
+          546
+        ]
+      ]
+    },
+    {
+      "id": "host-finance",
+      "name": "宿主 · finance",
+      "package": "apps/domain-host",
+      "zone": "untrusted",
+      "x": 660,
+      "y": 310,
+      "domain": "finance",
+      "importRoute": [
+        [
+          660,
+          345
+        ],
+        [
+          660,
+          546
+        ]
+      ]
+    },
+    {
+      "id": "proxy-tech",
+      "name": "工具代理 · tech",
+      "package": "apps/tool-proxy",
+      "zone": "trusted-secret",
+      "x": 960,
+      "y": 80,
+      "domain": "tech",
+      "secrets": "vault · APPROVAL_SECRET",
+      "importRoute": [
+        [
+          1058,
+          92
+        ],
+        [
+          1100,
+          92
+        ],
+        [
+          1100,
+          546
+        ]
+      ]
+    },
+    {
+      "id": "proxy-finance",
+      "name": "工具代理 · finance",
+      "package": "apps/tool-proxy",
+      "zone": "trusted-secret",
+      "x": 960,
+      "y": 310,
+      "domain": "finance",
+      "secrets": "vault · APPROVAL_SECRET",
+      "importRoute": [
+        [
+          960,
+          345
+        ],
+        [
+          960,
+          546
+        ]
+      ]
+    },
+    {
+      "id": "kernel",
+      "name": "durable-kernel（库）",
+      "package": "packages/durable-kernel",
+      "zone": "neutral",
+      "x": 775,
+      "y": 570,
+      "library": true,
+      "w": 680,
+      "h": 44
+    },
+    {
+      "id": "llm",
+      "name": "LLM 提供方（OpenAI 兼容）",
+      "zone": "neutral",
+      "x": 400,
+      "y": 60,
+      "external": true
+    }
+  ],
+  "forbidden": [
+    {
+      "a": "host-tech",
+      "b": "host-finance",
+      "label": "tech ⇎ finance 禁行",
+      "t": 0.3
+    }
+  ],
+  "httpEdges": [
+    {
+      "from": "console",
+      "to": "gateway",
+      "label": "/api/*（CONSOLE_TOKEN）",
+      "basis": "CONTRACT.md Console API；console 唯一的 fetch 目标是 GATEWAY_URL",
+      "evidence": [
+        {
+          "file": "apps/console/src/api.ts",
+          "pattern": "fetch\\(`\\$\\{GATEWAY_URL\\}\\$\\{path\\}`"
+        },
+        {
+          "file": "apps/gateway/src/gateway.ts",
+          "pattern": "app\\.get\\(\"/api/overview\""
+        }
+      ]
+    },
+    {
+      "from": "external",
+      "to": "gateway",
+      "label": "webhook / IM 回调（未验签）",
+      "basis": "CONTRACT.md External；入口开放，验签是 TODO",
+      "evidence": [
+        {
+          "file": "apps/gateway/src/gateway.ts",
+          "pattern": "app\\.post\\(\"/webhooks/sentry\""
+        },
+        {
+          "file": "apps/gateway/src/gateway.ts",
+          "pattern": "app\\.post\\(`/im/\\$\\{ch\\}/card-callback`"
+        }
+      ]
+    },
+    {
+      "from": "gateway",
+      "to": "host-tech",
+      "label": "事件投递 / 任务查询",
+      "basis": "gateway 按 domain 选 host URL，POST /tasks/:id/events、GET /tasks",
+      "evidence": [
+        {
+          "file": "apps/gateway/src/main.ts",
+          "pattern": "HOST_TECH_URL"
+        },
+        {
+          "file": "apps/gateway/src/gateway.ts",
+          "pattern": "cfg\\.hosts\\[domain\\]\\.url\\)\\}/tasks/"
+        }
+      ]
+    },
+    {
+      "from": "gateway",
+      "to": "host-finance",
+      "label": "事件投递 / 任务查询",
+      "basis": "同上",
+      "evidence": [
+        {
+          "file": "apps/gateway/src/main.ts",
+          "pattern": "HOST_FINANCE_URL"
+        },
+        {
+          "file": "apps/gateway/src/gateway.ts",
+          "pattern": "cfg\\.hosts\\[domain\\]\\.url\\)\\}/tasks/"
+        }
+      ]
+    },
+    {
+      "from": "host-tech",
+      "to": "gateway",
+      "label": "推审批卡片 /internal/approvals",
+      "basis": "CONTRACT.md「host → gateway: POST {gateway}/internal/approvals」",
+      "evidence": [
+        {
+          "file": "apps/domain-host/src/main.ts",
+          "pattern": "GATEWAY_URL"
+        },
+        {
+          "file": "apps/domain-host/src/host.ts",
+          "pattern": "\\$\\{cfg\\.gatewayUrl\\}/internal/approvals"
+        }
+      ]
+    },
+    {
+      "from": "host-finance",
+      "to": "gateway",
+      "label": "推审批卡片 /internal/approvals",
+      "basis": "同上",
+      "evidence": [
+        {
+          "file": "apps/domain-host/src/main.ts",
+          "pattern": "GATEWAY_URL"
+        },
+        {
+          "file": "apps/domain-host/src/host.ts",
+          "pattern": "\\$\\{cfg\\.gatewayUrl\\}/internal/approvals"
+        }
+      ]
+    },
+    {
+      "from": "host-tech",
+      "to": "proxy-tech",
+      "label": "/v1/tools/*（host token + proof）",
+      "basis": "toolsets.ts 所有工具都 POST 到 proxyUrl；tech 默认 4101",
+      "evidence": [
+        {
+          "file": "apps/domain-host/src/main.ts",
+          "pattern": "PROXY_URL \\?\\? \\(domain === \"tech\" \\? \"http://127\\.0\\.0\\.1:4101\""
+        },
+        {
+          "file": "apps/domain-host/src/toolsets.ts",
+          "pattern": "\\$\\{cfg\\.proxyUrl\\}/v1/tools/"
+        }
+      ]
+    },
+    {
+      "from": "host-finance",
+      "to": "proxy-finance",
+      "label": "/v1/tools/*（host token + proof）",
+      "basis": "同上；finance 默认 4102",
+      "evidence": [
+        {
+          "file": "apps/domain-host/src/main.ts",
+          "pattern": ": \"http://127\\.0\\.0\\.1:4102\"\\)"
+        },
+        {
+          "file": "apps/domain-host/src/toolsets.ts",
+          "pattern": "\\$\\{cfg\\.proxyUrl\\}/v1/tools/"
+        }
+      ]
+    },
+    {
+      "from": "proxy-tech",
+      "to": "timer",
+      "label": "timer_set / 取消定时器",
+      "basis": "tool-proxy main.ts 的 timers.set/cancel 直接 fetch timer-service（CONTRACT.md 没写这条边）",
+      "evidence": [
+        {
+          "file": "apps/tool-proxy/src/main.ts",
+          "pattern": "TIMER_URL"
+        },
+        {
+          "file": "apps/tool-proxy/src/main.ts",
+          "pattern": "fetch\\(`\\$\\{timerUrl\\}/timers`"
+        }
+      ],
+      "via": [
+        900,
+        470
+      ]
+    },
+    {
+      "from": "proxy-finance",
+      "to": "timer",
+      "label": "timer_set / 取消定时器",
+      "basis": "同上",
+      "evidence": [
+        {
+          "file": "apps/tool-proxy/src/main.ts",
+          "pattern": "fetch\\(`\\$\\{timerUrl\\}/timers/\\$\\{encodeURIComponent\\(timerId\\)\\}`"
+        }
+      ]
+    },
+    {
+      "from": "timer",
+      "to": "gateway",
+      "label": "timer.fired → /internal/events",
+      "basis": "CONTRACT.md「/internal/events (from timer-service)」；timer 不直接回调 host，由 gateway 转发",
+      "evidence": [
+        {
+          "file": "apps/timer-service/src/main.ts",
+          "pattern": "GATEWAY_URL"
+        },
+        {
+          "file": "apps/timer-service/src/main.ts",
+          "pattern": "fetch\\(`\\$\\{gateway\\}/internal/events`"
+        }
+      ]
+    },
+    {
+      "from": "gateway",
+      "to": "timer",
+      "label": "/api/timers、clock 代理",
+      "basis": "CONTRACT.md「GET /api/timers (proxy to timer-service)」",
+      "evidence": [
+        {
+          "file": "apps/gateway/src/main.ts",
+          "pattern": "TIMER_URL"
+        },
+        {
+          "file": "apps/gateway/src/gateway.ts",
+          "pattern": "cfg\\.timerUrl\\)\\}/admin/advance"
+        }
+      ]
+    },
+    {
+      "from": "gateway",
+      "to": "proxy-tech",
+      "label": "/v1/_world（ADMIN_TOKEN）",
+      "basis": "CONTRACT.md「GET /api/world/:domain (proxy to tool-proxy /v1/_world with admin token)」",
+      "evidence": [
+        {
+          "file": "apps/gateway/src/main.ts",
+          "pattern": "PROXY_TECH_URL"
+        },
+        {
+          "file": "apps/gateway/src/gateway.ts",
+          "pattern": "cfg\\.proxyUrls\\[d\\]\\)\\}/v1/_world"
+        }
+      ]
+    },
+    {
+      "from": "gateway",
+      "to": "proxy-finance",
+      "label": "/v1/_world（ADMIN_TOKEN）",
+      "basis": "同上",
+      "evidence": [
+        {
+          "file": "apps/gateway/src/main.ts",
+          "pattern": "PROXY_FINANCE_URL"
+        },
+        {
+          "file": "apps/gateway/src/gateway.ts",
+          "pattern": "cfg\\.proxyUrls\\[d\\]\\)\\}/v1/_world"
+        }
+      ]
+    },
+    {
+      "from": "host-tech",
+      "to": "llm",
+      "label": "chat.completions（LLM_MODE=openai）",
+      "basis": "domain-host main.ts 在 openai 模式下 new OpenAI；默认 mock 模式不出网",
+      "evidence": [
+        {
+          "file": "apps/domain-host/src/main.ts",
+          "pattern": "new OpenAI\\(\\{ apiKey: env\\.LLM_API_KEY"
+        }
+      ]
+    },
+    {
+      "from": "host-finance",
+      "to": "llm",
+      "label": "chat.completions（LLM_MODE=openai）",
+      "basis": "同上",
+      "evidence": [
+        {
+          "file": "apps/domain-host/src/main.ts",
+          "pattern": "new OpenAI\\(\\{ apiKey: env\\.LLM_API_KEY"
+        }
+      ]
+    }
+  ],
+  "canvas": {
+    "w": 1160,
+    "h": 620
+  }
+}

@@ -47,13 +47,14 @@ CREATE TABLE IF NOT EXISTS outbox_records (
   call_id TEXT NOT NULL UNIQUE REFERENCES effects(call_id),
   summary TEXT NOT NULL,
   status TEXT NOT NULL CHECK (status IN
-    ('PENDING','APPROVED','REJECTED','EXECUTING','EXECUTED','FAILED','INTERRUPTED')),
+    ('PENDING','APPROVED','REJECTED','EXECUTING','EXECUTED','FAILED','INTERRUPTED','EXPIRED')),
   card_ref TEXT,
   notified_at INTEGER,
   decided_by TEXT,
   decision_note TEXT,
   decision_proof TEXT,
   decided_at INTEGER,
+  expires_at INTEGER,
   created_at INTEGER NOT NULL
 );
 
