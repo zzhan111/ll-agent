@@ -26,13 +26,40 @@ export function proxyTool(cfg: ProxyClientCfg, meta: Meta): ToolDef {
         headers["x-outbox-id"] = ctx.outboxId;
         headers["x-approval-proof"] = ctx.approvalProof;
       }
+      const maxRetries = 5;
+      const backoffMs = (attempt: number, res?: Response) => {
+        const retryAfter = Number(res?.headers?.get?.("retry-after"));
+        const headerMs = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 0;
+        return Math.min(Math.max(headerMs, 500 * 2 ** attempt), 10_000);
+      };
       for (let attempt = 0; ; attempt++) {
-        const res = await f(`${cfg.proxyUrl}/v1/tools/${meta.name}`, { method: "POST", headers, body: JSON.stringify({ args }) });
+        let res: Response;
+        try {
+          res = await f(`${cfg.proxyUrl}/v1/tools/${meta.name}`, { method: "POST", headers, body: JSON.stringify({ args }) });
+        } catch (err) {
+          if (meta.replay === "safe" && attempt < maxRetries) {
+            await sleep(backoffMs(attempt));
+            continue;
+          }
+          throw err;
+        }
         const body: any = await res.json().catch(() => ({}));
         if (res.ok && body.ok) return body.result;
+        const code = body?.error?.code;
         // Another attempt with the same key is still running: wait and re-ask (the proxy replays the stored answer).
         // Other 409s (HEAD_SHA_MISMATCH, OUTCOME_UNKNOWN, PR_NOT_OPEN) are final answers, not retried.
-        if (res.status === 409 && body?.error?.code === "IN_FLIGHT" && attempt < 5) { await sleep(200 * (attempt + 1)); continue; }
+        if (res.status === 409 && code === "IN_FLIGHT" && attempt < maxRetries) { await sleep(200 * (attempt + 1)); continue; }
+        // Only replay:"safe" tools may retry transient sandbox/proxy failures with the same Idempotency-Key.
+        // Never retry write tools blindly, and never retry terminal 429s (CHECK_FUSE_TRIPPED) or terminal 502s (SANDBOX_FAILED/SANDBOX_BAD_OUTPUT).
+        const transient =
+          meta.replay === "safe" &&
+          attempt < maxRetries &&
+          ((res.status === 429 && code === "SANDBOX_BUSY") ||
+            ((res.status === 502 || res.status === 504) && (body?.error?.retryable === true || code === "SANDBOX_HOST_ERROR" || !code)));
+        if (transient) {
+          await sleep(backoffMs(attempt, res));
+          continue;
+        }
         const e = body?.error;
         throw new Error(e ? `${e.code}: ${e.message}` : `proxy HTTP ${res.status}`);
       }

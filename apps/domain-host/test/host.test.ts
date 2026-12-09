@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { approvalProof, Kernel } from "@ll/durable-kernel";
+import { createProxyApp, ProxyDb, SandboxRunner, ToolError } from "@ll/tool-proxy";
 import { assertNoBusinessSecrets, buildRegistry } from "../src/index.js";
-import { FIN_TEXT, SENTRY, stack } from "./harness.js";
+import { FIN_TEXT, HOST_TOKEN, SECRET, SENTRY, stack } from "./harness.js";
 
 const SRE = { create: { template: "sre-guard", title: "order-api NPE" } };
 const AP = { create: { template: "ap-reconciler", title: "闲鱼回收订单对账" } };
@@ -287,5 +288,89 @@ describe("host without gateway reachable", () => {
     await s.event("sre-1", "webhook.sentry", { ...SENTRY, event_id: "evt-2" }, {});
     expect(s.approvals.size).toBe(1);
     expect((await s.pendingOutbox("sre-1"))[0].notifiedAt).not.toBeNull();
+  });
+});
+
+describe("proxyTool transient retry for replay:safe tools (R6-M1)", () => {
+  it("retries 429 SANDBOX_BUSY and retryable 502 with the same Idempotency-Key until sandbox succeeds, without retrying terminal errors or unsafe writes", async () => {
+    const db = new ProxyDb(":memory:");
+    let orphanActive = true;
+    let daemonOutage = true;
+    const seenKeys: string[] = [];
+    const sleeps: number[] = [];
+    const sandbox = new SandboxRunner({
+      db,
+      driver: {
+        async activeContainers() {
+          if (orphanActive) {
+            orphanActive = false;
+            return ["orphan-1"];
+          }
+          return [];
+        },
+        async run(i) {
+          if (daemonOutage) {
+            daemonOutage = false;
+            throw new ToolError("SANDBOX_HOST_ERROR", "daemon hiccup", 502, true);
+          }
+          return { containerId: i.containerId, candidateSha: "sha-reattached", changedFiles: ["src/a.ts"], diffSummary: "1 file", checksSummary: "ok", rounds: 1 };
+        },
+        async reattach(containerId) {
+          if (daemonOutage) {
+            daemonOutage = false;
+            throw new ToolError("SANDBOX_HOST_ERROR", "daemon hiccup", 502, true);
+          }
+          return { containerId, candidateSha: "sha-reattached", changedFiles: ["src/a.ts"], diffSummary: "1 file", checksSummary: "ok", rounds: 1 };
+        },
+      },
+    });
+    const proxyApp = createProxyApp({ domain: "tech", db, approvalSecret: SECRET, callers: { [HOST_TOKEN]: { name: "host-tech" } }, sandbox });
+    const fetchSpy = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = new Request(input, init);
+      seenKeys.push(req.headers.get("idempotency-key") ?? "");
+      return proxyApp.fetch(req);
+    }) as typeof fetch;
+
+    const reg = buildRegistry("tech", { proxyUrl: "http://proxy-tech", hostToken: HOST_TOKEN, fetch: fetchSpy, sleep: async (ms) => { sleeps.push(ms); } });
+    const sbTool = reg.get("sandbox_run_blueprint")!;
+    const res = await sbTool.execute(
+      { task_prompt: "fix", owned_paths: ["src/**"] },
+      { taskId: "sre-1", domain: "tech", callId: "c1", idempotencyKey: "sre-1:c1", attempt: 1, setBusiness: () => {} },
+    );
+    expect(res).toMatchObject({ candidateSha: "sha-reattached", reattached: true });
+    expect(seenKeys).toEqual(["sre-1:c1", "sre-1:c1", "sre-1:c1"]);
+    expect(sleeps).toHaveLength(2);
+
+    // Terminal 429 CHECK_FUSE_TRIPPED must not be retried.
+    let fuseCalls = 0;
+    const fuseReg = buildRegistry("tech", {
+      proxyUrl: "http://proxy-tech",
+      hostToken: HOST_TOKEN,
+      sleep: async () => {},
+      fetch: (async () => {
+        fuseCalls++;
+        return new Response(JSON.stringify({ ok: false, error: { code: "CHECK_FUSE_TRIPPED", message: "too many rounds" } }), { status: 429 });
+      }) as typeof fetch,
+    });
+    await expect(
+      fuseReg.get("sandbox_run_blueprint")!.execute({ task_prompt: "fix", owned_paths: ["src/**"] }, { taskId: "sre-1", domain: "tech", callId: "c2", idempotencyKey: "sre-1:c2", attempt: 1, setBusiness: () => {} }),
+    ).rejects.toThrow(/CHECK_FUSE_TRIPPED/);
+    expect(fuseCalls).toBe(1);
+
+    // replay:"unsafe" write tool must never retry 502 or 429.
+    let writeCalls = 0;
+    const writeReg = buildRegistry("tech", {
+      proxyUrl: "http://proxy-tech",
+      hostToken: HOST_TOKEN,
+      sleep: async () => {},
+      fetch: (async () => {
+        writeCalls++;
+        return new Response(JSON.stringify({ ok: false, error: { code: "SANDBOX_HOST_ERROR", message: "boom", retryable: true } }), { status: 502 });
+      }) as typeof fetch,
+    });
+    await expect(
+      writeReg.get("git_create_pr")!.execute({ title: "t", branch: "b", diff: "d" }, { taskId: "sre-1", domain: "tech", callId: "c3", idempotencyKey: "sre-1:c3", attempt: 1, setBusiness: () => {} }),
+    ).rejects.toThrow(/SANDBOX_HOST_ERROR/);
+    expect(writeCalls).toBe(1);
   });
 });

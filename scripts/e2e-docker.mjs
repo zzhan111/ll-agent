@@ -65,9 +65,9 @@ if (repo) ok(!sh("git", ["-C", repo, "show", "HEAD:docs/invariants.json"]).inclu
 
 const inj = await sandbox(`sre-e2e:${run}:inject`, { task_prompt: "x", owned_paths: ["src/**"], base_ref: "--lock" });
 ok(inj.status === 400 && inj.body.error?.code === "BAD_ARGS", "option-looking base_ref is refused (400)");
-if (repo) ok(tryRun("git", ["-C", repo, "worktree", "list"])?.split("\n").length === 1, "no git worktrees were created");
+if (repo) ok(tryRun("git", ["-C", repo, "worktree", "list"])?.split(/\r?\n/).length === 1, "no git worktrees were created");
 
-const proxyCtr = sh("docker", ["ps", "-q", "--filter", "label=com.docker.compose.service=proxy-tech"]).split("\n")[0];
+const proxyCtr = sh("docker", ["ps", "-q", "--filter", "label=com.docker.compose.service=proxy-tech"]).split(/\r?\n/)[0]?.trim();
 if (proxyCtr) ok(sh("docker", ["exec", proxyCtr, "sh", "-c", "ls -A /tmp/ll-sandbox 2>/dev/null || true"]) === "", "proxy-tech left no scratch files (/tmp/ll-sandbox empty)");
 
 const protoTokens = await Promise.all(
@@ -82,6 +82,7 @@ const protoTokens = await Promise.all(
 ok(protoTokens.every((s) => s === 401), `prototype member names are not host tokens (${protoTokens.join(", ")})`);
 
 console.log("\n== orphan capacity after proxy restart (R5-M3) ==");
+if (!proxyCtr) throw new Error("proxy-tech container not found");
 const orphan = `ll-orphan-${run}`;
 const orphanKey = `sre-e2e:${run}:after-orphan`;
 const orphanArgs = { task_prompt: `add the e2e marker (${run}-after-orphan)`, owned_paths: ["src/**"], checks: ["syntax"] };

@@ -176,7 +176,7 @@ export function createProxyApp(cfg: ProxyConfig) {
       if (e instanceof ToolError) {
         status = e.status;
         retryable = e.retryable;
-        payload = { ok: false, error: { code: e.code, message: e.message } };
+        payload = { ok: false, error: { code: e.code, message: e.message, ...(e.retryable ? { retryable: true } : {}) } };
       } else {
         // Unexpected: outcome unknown. Do NOT cache; leave IN_FLIGHT so a retry re-checks after the timeout.
         cfg.db.log(now(), caller.name, name, taskId, "CRASH", String((e as Error)?.message));

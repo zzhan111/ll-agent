@@ -529,7 +529,7 @@ describe("docker sandbox driver: host-side isolation (B1, R2-B1)", () => {
     expect(containers.size).toBe(0);
   });
 
-  it("a restarted proxy counts an orphan even without a DB row, and only starts new work once it exits (R5-M3)", async () => {
+  it("a restarted proxy counts an orphan even without a DB row, and only starts new work once it exits (R5-M3, R6-S1)", async () => {
     const db = new ProxyDb(":memory:");
     const { exec, calls, containers } = fakeDocker(() => {});
     containers.set("orphan", { dir: "unused", base: "unused", state: "running" });
@@ -539,11 +539,77 @@ describe("docker sandbox driver: host-side isolation (B1, R2-B1)", () => {
     expect(logs.join("\n")).toContain("orphan");
     await expect(sandbox.runBlueprint(input)).rejects.toMatchObject({ code: "SANDBOX_BUSY", status: 429 });
     expect(calls.some((c) => c[0] === "create" || c[0] === "rm")).toBe(false);
-    expect(db.getSandboxJob(input.idemKey).status).toBe("RUNNING");
+    // 429 before admission must not leave an orphan RUNNING row or inflate launchCount on the real first run.
+    expect(db.getSandboxJob(input.idemKey)).toBeUndefined();
     containers.get("orphan")!.state = "exited";
-    await expect(sandbox.runBlueprint(input)).resolves.toMatchObject({ changedFiles: [] });
+    await expect(sandbox.runBlueprint(input)).resolves.toMatchObject({ changedFiles: [], launchCount: 1 });
     expect(calls.filter((c) => c[0] === "create")).toHaveLength(1);
     expect(containers.has("orphan")).toBe(true);
+  });
+
+  it.each(["cp", "start"])("docker %s failure cleans up its 'created' container and never deadlocks subsequent jobs (R6-B1)", async (failedStep) => {
+    const db = new ProxyDb(":memory:");
+    const repo = gitRepo();
+    const { exec, calls, containers } = fakeDocker((ws) => writeFileSync(join(ws, "src/a.ts"), "ok\n"));
+    let failFirst = true;
+    const flaky: ExecFn = (cmd, args, o) => {
+      const hit = cmd === "docker" && failFirst && (failedStep === "cp" ? args[0] === "cp" && args[1] === "-a" : args[0] === "start");
+      if (hit) {
+        failFirst = false;
+        return Promise.resolve({ code: 1, stdout: "", stderr: `docker ${failedStep} failed`, raw: Buffer.alloc(0) });
+      }
+      return exec(cmd, args, o);
+    };
+    const sandbox = new SandboxRunner({ db, log: () => {}, driver: createDockerSandboxDriver({ image: "sb:1", repoRoot: repo, scratchDir: tmp("s-"), exec: flaky }) });
+    await expect(sandbox.runBlueprint({ ...input, idemKey: "job-a" })).rejects.toMatchObject({ code: "SANDBOX_HOST_ERROR", status: 502 });
+    expect(containers.size).toBe(0);
+    expect(calls.some((c) => c[0] === "rm")).toBe(true);
+    // Another job must not be wedged with 429 SANDBOX_BUSY.
+    await expect(sandbox.runBlueprint({ ...input, idemKey: "job-b" })).resolves.toMatchObject({ changedFiles: ["src/a.ts"], launchCount: 1 });
+  });
+
+  it("a leftover 'created' container from a mid-copy crash does not occupy a concurrency slot for other jobs (R6-B1)", async () => {
+    const db = new ProxyDb(":memory:");
+    const repo = gitRepo();
+    const { exec, containers } = fakeDocker((ws) => writeFileSync(join(ws, "src/a.ts"), "ok\n"));
+    containers.set("crashed-created", { dir: "unused", base: "unused", state: "created" });
+    const sandbox = new SandboxRunner({ db, log: () => {}, driver: createDockerSandboxDriver({ image: "sb:1", repoRoot: repo, scratchDir: tmp("s-"), exec }) });
+    await expect(sandbox.runBlueprint({ ...input, idemKey: "job-after-created" })).resolves.toMatchObject({ changedFiles: ["src/a.ts"], launchCount: 1 });
+    expect(containers.has("crashed-created")).toBe(true);
+  });
+
+  it("with maxConcurrent=2 and 1 running orphan, two simultaneous callers admit 1 and 429 1 instead of mutually rejecting both (R6-S1)", async () => {
+    const db = new ProxyDb(":memory:");
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let activeCalls = 0;
+    const driver = {
+      async activeContainers() {
+        activeCalls++;
+        // Let both callers reach activeContainers before returning if admission is not serialized.
+        await new Promise((r) => setTimeout(r, 15));
+        return ["orphan-1"];
+      },
+      async run(i: SandboxRunInput) {
+        await gate;
+        return ok({ containerId: i.containerId });
+      },
+    };
+    const sandbox = new SandboxRunner({ db, driver, maxConcurrent: 2 });
+    const settledP = Promise.allSettled([
+      sandbox.runBlueprint({ ...input, idemKey: "c-1" }),
+      sandbox.runBlueprint({ ...input, idemKey: "c-2" }),
+    ]);
+    // With serialized admission, only 1 activeContainers probe can run at a time; both cannot probe concurrently.
+    await new Promise((r) => setTimeout(r, 5));
+    expect(activeCalls).toBe(1);
+    await new Promise((r) => setTimeout(r, 40));
+    release();
+    const settled = await settledP;
+    expect(settled.filter((s) => s.status === "fulfilled")).toHaveLength(1);
+    const rejected = settled.filter((s): s is PromiseRejectedResult => s.status === "rejected");
+    expect(rejected).toHaveLength(1);
+    expect(rejected[0]!.reason).toMatchObject({ code: "SANDBOX_BUSY", status: 429 });
   });
 
   it("a DONE row whose container survived a crash is cleaned up on the next call", async () => {

@@ -604,9 +604,11 @@ export function createDockerSandboxDriver(opts: DockerSandboxOptions): SandboxDr
   return {
     async activeContainers() {
       const r = await must("docker", ["ps", "-a", "--filter", "label=ll.sandbox=1", "--format", "{{.Names}} {{.State}}"]);
-      return r.stdout.trim().split("\n").filter(Boolean).flatMap((line) => {
+      return r.stdout.trim().split(/\r?\n/).filter(Boolean).flatMap((line) => {
         const [name, state] = line.trim().split(/\s+/);
-        return state === "exited" || state === "dead" ? [] : [name!];
+        // Only containers that may actually be running/attached to ll-sandbox occupy a concurrency slot.
+        // A "created" container never started and can never exit on its own; counting it would deadlock all jobs.
+        return !state || ["created", "exited", "dead"].includes(state) ? [] : [name!];
       });
     },
     async run(input) {
@@ -634,8 +636,14 @@ export function createDockerSandboxDriver(opts: DockerSandboxOptions): SandboxDr
         opts.image,
         input.taskPrompt,
       ]);
-      await must("docker", ["cp", "-a", "-", `${id}:/workspace`], { input: tar, timeoutMs: 120_000 });
-      await must("docker", ["start", id]);
+      try {
+        await must("docker", ["cp", "-a", "-", `${id}:/workspace`], { input: tar, timeoutMs: 120_000 });
+        await must("docker", ["start", id]);
+      } catch (e) {
+        // Container never started running: remove the half-baked "created" container and its volume before retrying.
+        await cleanup(id);
+        throw e;
+      }
       return collect(id, input);
     },
     async reattach(containerId, input) {
@@ -682,6 +690,7 @@ export class SandboxRunner {
   private readonly maxConcurrent: number;
   private readonly activeIds = new Set<string>();
   private readonly waiting: Array<() => void> = [];
+  private admitChain: Promise<void> = Promise.resolve();
 
   constructor(
     private readonly opts: {
@@ -709,8 +718,30 @@ export class SandboxRunner {
   }
 
   private async withSlot<T>(containerId: string, fn: () => Promise<T>): Promise<T> {
-    while (this.activeIds.size >= this.maxConcurrent) await new Promise<void>((r) => this.waiting.push(r));
-    this.activeIds.add(containerId);
+    if (this.driver.activeContainers) {
+      // Serialize admission checks against the daemon so concurrent callers with maxConcurrent >= 2 do not
+      // count each other before admission and mutually reject with 429 when an orphan occupies one slot.
+      let releaseGate!: () => void;
+      const prev = this.admitChain;
+      this.admitChain = new Promise<void>((r) => (releaseGate = r));
+      await prev;
+      try {
+        while (this.activeIds.size >= this.maxConcurrent) await new Promise<void>((r) => this.waiting.push(r));
+        // Re-read the daemon before each attempt, not just at startup: a prior transient failure may have
+        // released its in-memory slot while its container kept running. Never delete that survivor.
+        const active = await this.driver.activeContainers();
+        const others = new Set([...this.activeIds, ...active]);
+        others.delete(containerId);
+        if (others.size >= this.maxConcurrent)
+          throw new ToolError("SANDBOX_BUSY", "surviving sandbox containers occupy all slots; retry after they finish", 429, true);
+        this.activeIds.add(containerId);
+      } finally {
+        releaseGate();
+      }
+    } else {
+      while (this.activeIds.size >= this.maxConcurrent) await new Promise<void>((r) => this.waiting.push(r));
+      this.activeIds.add(containerId);
+    }
     try {
       return await fn();
     } finally {
@@ -753,20 +784,15 @@ export class SandboxRunner {
     const containerId: string = existing?.container_id ?? sandboxContainerId(input.idemKey);
     const runInput: SandboxRunInput = { ...input, containerId, llmProxyUrl: this.llmProxyUrl, env };
     const recovering = existing?.status === "RUNNING";
-    if (!recovering) db.insertSandboxJob({ idemKey: input.idemKey, taskId: input.taskId, containerId, startedAt: this.clock() });
 
     const work = (async (): Promise<SandboxBlueprintResult> => {
       let res: SandboxDriverResult | null = null;
       try {
         let reattached = false;
         res = await this.withSlot(containerId, async () => {
-          // Re-read the daemon before each attempt, not just at startup: a prior transient failure may have
-          // released its in-memory slot while its container kept running. Never delete that survivor.
-          const active = await this.driver.activeContainers?.() ?? [];
-          const others = new Set([...this.activeIds, ...active]);
-          others.delete(containerId);
-          if (others.size >= this.maxConcurrent)
-            throw new ToolError("SANDBOX_BUSY", "surviving sandbox containers occupy all slots; retry after they finish", 429, true);
+          // Persist the container id only once a slot is admitted, so a 429 SANDBOX_BUSY rejection neither
+          // leaves an orphan RUNNING row nor inflates launchCount when the job actually starts later.
+          if (!recovering) db.insertSandboxJob({ idemKey: input.idemKey, taskId: input.taskId, containerId, startedAt: this.clock() });
           const again = recovering && this.driver.reattach ? await this.driver.reattach(containerId, runInput) : null;
           reattached = !!again;
           if (again) return again;
@@ -798,7 +824,8 @@ export class SandboxRunner {
         throw te;
       } finally {
         this.inflight.delete(input.idemKey);
-        if (db.getSandboxJob(input.idemKey)?.status !== "RUNNING") await this.cleanup(containerId);
+        const cur = db.getSandboxJob(input.idemKey);
+        if (cur && cur.status !== "RUNNING") await this.cleanup(containerId);
       }
     })();
 

@@ -53,6 +53,8 @@ CONSOLE_ORIGINS=http://127.0.0.1:5173
 
 ### A3. 启动
 
+> 若刚重启过 Windows，先手动启动 **Docker Desktop**（其默认关闭开机自启 AutoStart），待引擎就绪后再执行下列命令。
+
 ```powershell
 docker compose -f docker-compose.yml -f docker-compose.sandbox.yml -f docker-compose.e2e.yml up -d --build
 docker compose -f docker-compose.yml -f docker-compose.sandbox.yml -f docker-compose.e2e.yml ps -a
@@ -80,9 +82,10 @@ node scripts/e2e-docker.mjs --env-file .env
 2. 同一个 Idempotency-Key 重放，拿到同一个结果，不会再跑一次。
 3. 让模型改 `docs/invariants.json`（受保护文件）→ 403 `OWNED_PATHS_VIOLATION`，文件未变。
 4. `base_ref` 传 `--lock` 这类选项注入 → 400。
-5. `ll-sandbox` 是 internal 网络，上面只有 `llm-relay-sandbox`。
-6. 推一个审批：卡片上的检查结果来自 proxy 记录，不采信参数里伪造的 `checksSummary`。
-7. 控制台前端包里没有任何 token；未登录访问 `/api/overview` 返回 401。
+5. 模拟 `proxy-tech` 重启且存在运行中孤儿沙箱容器：新任务返回可重试 429 `SANDBOX_BUSY` 且不误删孤儿；孤儿退出后，用同一个 Idempotency-Key 重试直接成功（429 未写入终态缓存）。
+6. `ll-sandbox` 是 internal 网络，上面只有 `llm-relay-sandbox`。
+7. 推一个审批：卡片上的检查结果来自 proxy 记录，不采信参数里伪造的 `checksSummary`。
+8. 控制台前端包里没有任何 token；未登录访问 `/api/overview` 返回 401。
 
 可选的手工检查：
 
@@ -168,3 +171,4 @@ pnpm -r test
 - **构建很慢 / 拉不到镜像**：国内网络需在 Docker Desktop → Docker Engine 配置 `registry-mirrors`。
 - **端口被占用**：改 `GATEWAY_BIND`/`CONSOLE_BIND` 只能换网卡，端口在 compose 里固定为 4000 / 5173。
 - **`SANDBOX_REPO_HOST_DIR` 指向 WSL 内的仓库**：可以写 `\\wsl$\Ubuntu\home\me\repo`，但更推荐直接用 Windows 盘路径，或在 WSL 里执行全部命令（此时按 Linux 填写）。
+- **容器内手工对 Windows 盘挂载的仓库跑 `git` 报 `detected dubious ownership`**：Windows 盘挂载进 Linux 容器后的文件属主与容器内用户（`1000:1000`）不一致，属于正常现象。`proxy-tech` 沙箱驱动调用 `git` 时已自动带 `-c safe.directory=*` 处理；如果需要在容器内手工排障执行 `git`，自行加上 `-c safe.directory=/sandbox-repo`（或 `*`）即可。
