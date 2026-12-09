@@ -11,12 +11,12 @@ export function AuthGate({ children }: { children: (operator: string, signOut: (
   const [busy, setBusy] = useState(false);
 
   const check = useCallback(async () => {
+    const hadToken = !!(getToken() || token); // api.session may synchronously dispatch ll:unauthorized and clear it
     try {
       const s = await api.session();
       setState({ kind: "ready", operator: s.operator });
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) {
-        const hadToken = !!(getToken() || token); // read before clearing, or the message never shows
         clearToken();
         setState({ kind: "login", error: hadToken ? "令牌无效或已停用" : undefined });
       } else setState({ kind: "login", error: e instanceof Error ? e.message : String(e) });

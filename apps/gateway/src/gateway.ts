@@ -339,18 +339,25 @@ export function createGatewayRuntime(cfg: GatewayConfig) {
       }
     }
     const decision = a.action === "approve" ? "APPROVED" : "REJECTED";
+    // Check before replay/claim: a mismatched retry must not replace the original request's receipt.
+    // Unknown decisions on pre-migration rows also fail closed; never guess an earlier action.
+    if (row.forwardedRequestId === requestId && row.forwardedDecision !== decision)
+      return { status: 409, body: { ok: false, error: "DECISION_MISMATCH", outboxId: row.outboxId } };
     return idempotent(route, requestId, async () => {
+      const row = db.getApproval(a.outboxId)!;
       // A retry of a decision that already went to the host must reach it again even if the approval has
       // expired meanwhile: the host may have acted on it, and only the kernel (deduping on requestId) knows.
       const retryOfForwarded = row.forwardedRequestId === requestId;
-      if (!retryOfForwarded && (row.status === "EXPIRED" || (row.status === "PENDING" && row.expiresAt != null && now() > row.expiresAt))) {
+      const expired = row.status === "EXPIRED" || (row.expiresAt != null && now() > row.expiresAt);
+      if (!retryOfForwarded && expired) {
         db.expireApproval(row.outboxId, now());
         return { status: 410, body: { ok: false, error: "OUTBOX_EXPIRED", outboxId: row.outboxId } };
       }
       const payload: Record<string, unknown> = { outboxId: row.outboxId, decision, actor: a.actor };
       if (a.note != null && a.note !== "") payload.note = a.note;
       if (typeof a.resume === "boolean") payload.resume = a.resume;
-      if (decision === "APPROVED") {
+      // After expiry this is a receipt query only. Even an untrusted/slow-clock host gets no new authority.
+      if (decision === "APPROVED" && !expired) {
         const rawSha = row.args && typeof row.args === "object" ? (row.args as Record<string, unknown>).candidateSha : undefined;
         const artifactHash = typeof rawSha === "string" && rawSha.length > 0 ? rawSha : undefined;
         payload.proof = approvalProof(
@@ -360,17 +367,23 @@ export function createGatewayRuntime(cfg: GatewayConfig) {
         );
       }
 
-      db.markDecisionForwarded(row.outboxId, requestId);
+      db.markDecisionForwarded(row.outboxId, requestId, decision);
       const h = await postHostEvent(row.domain, row.taskId, { requestId, source, type: "outbox.decision", payload });
       if (h.status >= 500) return hostFailure(h);
       const hb = h.body && typeof h.body === "object" ? h.body : {};
       const body = { ...hb, ok: hb.ok ?? h.status < 300, duplicate: !!hb.duplicate, requestId, domain: row.domain, taskId: row.taskId, outboxId: row.outboxId, decision };
+      if (hb.ok === false && hb.error === "OUTBOX_EXPIRED") {
+        db.expireApproval(row.outboxId, now());
+        return { status: 410, body };
+      }
       if (h.status >= 400) return { status: h.status, body };
       // e.g. OUTBOX_ALREADY_APPROVED: the kernel is authoritative, leave our row as is.
       if (hb.ok === false) return { status: 409, body };
 
-      const card = renderDingTalkApprovalCard({ ...row, ...(row.machine ?? NO_MACHINE_FACTS), status: decision, decidedBy: a.actor, decisionNote: a.note ?? null });
-      if (db.decideApproval(row.outboxId, { status: decision, by: a.actor, note: a.note ?? null, at: now(), card }, { evenIfExpired: retryOfForwarded })) {
+      const receipt = hb.decisionStatus ?? hb.status;
+      const acceptedDecision = receipt === "APPROVED" || receipt === "REJECTED" ? receipt : decision;
+      const card = renderDingTalkApprovalCard({ ...row, ...(row.machine ?? NO_MACHINE_FACTS), status: acceptedDecision, decidedBy: a.actor, decisionNote: a.note ?? null });
+      if (db.decideApproval(row.outboxId, { status: acceptedDecision, by: a.actor, note: a.note ?? null, at: now(), card }, { evenIfExpired: retryOfForwarded })) {
         db.pushIm({ channel: "dingtalk", kind: "card_update", toUser: APPROVER_BY_DOMAIN[row.domain], payload: card, createdAt: now() });
         if (cfg.cardTransport) {
           // The decision already stands (the kernel has it); a failed card refresh is logged and kept on the row.
@@ -383,7 +396,7 @@ export function createGatewayRuntime(cfg: GatewayConfig) {
           );
         }
       }
-      return { status: 200, body: { ...body, approval: db.getApproval(row.outboxId) } };
+      return { status: 200, body: { ...body, decision: acceptedDecision, approval: db.getApproval(row.outboxId) } };
     });
   }
 

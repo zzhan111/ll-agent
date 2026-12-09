@@ -92,7 +92,9 @@ export function createHost(cfg: HostConfig) {
       try {
         const r = await k.handle(ev);
         const t = k.store.getTask();
-        return { status: 200 as const, body: { ...r, status: t.status, waitOn: t.waitOn } };
+        // Keep the kernel's durable decision receipt separate from the task's current execution state.
+        const decisionStatus = ev.type === "outbox.decision" ? r.status : undefined;
+        return { status: 200 as const, body: { ...r, decisionStatus, status: t.status, waitOn: t.waitOn } };
       } catch (e) {
         log(`[host:${cfg.domain}] task ${taskId} agent error: ${(e as Error).message}`);
         return { status: 502 as const, body: { ok: false, error: "AGENT_ERROR", message: (e as Error).message } };

@@ -41,6 +41,7 @@ export interface ApprovalRecord {
   machine: MachineFacts | null;
   /** requestId of the decision already sent to the host; its retries must reach the host even after expiry. */
   forwardedRequestId: string | null;
+  forwardedDecision: string | null;
 }
 
 export interface MachineFacts {
@@ -105,6 +106,7 @@ export class GatewayDb {
     if (!approvalCols.some((c) => c.name === "card_error")) this.db.exec("ALTER TABLE approvals ADD COLUMN card_error TEXT");
     if (!approvalCols.some((c) => c.name === "machine")) this.db.exec("ALTER TABLE approvals ADD COLUMN machine TEXT");
     if (!approvalCols.some((c) => c.name === "forwarded_request_id")) this.db.exec("ALTER TABLE approvals ADD COLUMN forwarded_request_id TEXT");
+    if (!approvalCols.some((c) => c.name === "forwarded_decision")) this.db.exec("ALTER TABLE approvals ADD COLUMN forwarded_decision TEXT");
     // Inbox tables created before the DEAD state existed carry the old CHECK constraint: rebuild them in place.
     const inboxSql = (this.db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='inbox'").get() as { sql: string } | undefined)?.sql ?? "";
     if (inboxSql && !inboxSql.includes("'DEAD'")) {
@@ -251,8 +253,8 @@ export class GatewayDb {
     return this.db.prepare("UPDATE inbox SET status='PENDING', attempts=0, next_at=?, done_at=NULL WHERE id=? AND status IN ('DEAD','PENDING')").run(now, id).changes === 1;
   }
   /** Records the first decision forwarded to the host for an approval. */
-  markDecisionForwarded(outboxId: string, requestId: string) {
-    this.db.prepare("UPDATE approvals SET forwarded_request_id=? WHERE outbox_id=? AND forwarded_request_id IS NULL").run(requestId, outboxId);
+  markDecisionForwarded(outboxId: string, requestId: string, decision: string) {
+    this.db.prepare("UPDATE approvals SET forwarded_request_id=?, forwarded_decision=? WHERE outbox_id=? AND forwarded_request_id IS NULL").run(requestId, decision, outboxId);
   }
   finishInbox(id: number, status: number, now: number) {
     this.db.prepare("UPDATE inbox SET status='DONE', attempts=attempts+1, last_status=?, last_error=NULL, done_at=? WHERE id=?").run(status, now, id);
@@ -331,5 +333,6 @@ function toApproval(r: any): ApprovalRecord {
     cardError: r.card_error ?? null,
     machine: r.machine ? JSON.parse(r.machine) : null,
     forwardedRequestId: r.forwarded_request_id ?? null,
+    forwardedDecision: r.forwarded_decision ?? null,
   };
 }

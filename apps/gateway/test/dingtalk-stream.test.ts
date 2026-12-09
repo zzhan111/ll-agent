@@ -1,4 +1,5 @@
 import Database from "better-sqlite3";
+import { Kernel, ToolRegistry } from "@ll/durable-kernel";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -469,21 +470,80 @@ describe("inbox lanes, keys and dead letters (R3-B2)", () => {
   });
 });
 
-describe("decision retries across approval expiry (R4-M2)", () => {
-  it("a decision whose first delivery timed out still reaches the host after the approval expired", async () => {
-    const { runtime, hosts, db } = setupRuntime({ approvers: { tech: ["lead"], finance: ["lead"] }, hostEventTimeoutMs: 50 });
-    hosts.finance.tasks.set("ap-1", { template: "ap-reconciler", events: [] });
-    db.insertApproval({ outboxId: "ob-x", domain: "finance", taskId: "ap-1", tool: "send_vendor_email", args: {}, summary: "", card: {}, createdAt: 1, expiresAt: Date.now() + 1e9, machine: null } as any);
-    const card = { outTrackId: "ob-x", userId: "lead", callbackId: "cb-x", content: JSON.stringify({ cardPrivateData: { params: { action: "approve" } } }) };
-    hosts.finance.mode = "throw";
-    expect((await runtime.handleDingTalkStreamCard(card, "f1")).status).toBeGreaterThanOrEqual(500);
-    hosts.finance.mode = "ok";
-    db.db.prepare("UPDATE approvals SET expires_at=1 WHERE outbox_id='ob-x'").run(); // expired before the retry
-    const r = await runtime.handleDingTalkStreamCard(card, "f2");
-    expect(r.status).toBe(200);
-    expect(db.getApproval("ob-x")!.status).toBe("APPROVED");
-    // a fresh decision on an expired approval is still refused
-    db.insertApproval({ outboxId: "ob-y", domain: "finance", taskId: "ap-1", tool: "t", args: {}, summary: "", card: {}, createdAt: 1, expiresAt: 1, machine: null } as any);
-    expect((await runtime.handleDingTalkStreamCard({ ...card, outTrackId: "ob-y", callbackId: "cb-y" }, "f3")).status).toBe(410);
+describe("decision retries across approval expiry (R5-B1)", () => {
+  it("records the host's decision receipt rather than the retried request's action", async () => {
+    const { runtime, db } = setupRuntime({
+      approvers: { finance: ["lead"] },
+      fetch: (async () => json({ ok: true, duplicate: true, decisionStatus: "REJECTED", status: "SLEEPING" })) as typeof fetch,
+    });
+    try {
+      db.insertApproval({ outboxId: "ob-receipt", domain: "finance", taskId: "ap-1", tool: "send_vendor_email", args: {}, summary: "", card: {}, createdAt: 1 });
+      const result = await runtime.handleDingTalkStreamCard({ outTrackId: "ob-receipt", userId: "lead", callbackId: "receipt", content: { params: { action: "approve" } } }, "f1");
+      expect(result).toMatchObject({ status: 200, body: { decision: "REJECTED" } });
+      expect(db.getApproval("ob-receipt")!.status).toBe("REJECTED");
+    } finally {
+      db.close();
+    }
+  });
+
+  it.each(["lost-request", "lost-response", "slow-host", "reject-flip"])("%s: expiry never grants new execution authority", async (scenario) => {
+    const dir = mkdtempSync(join(tmpdir(), "gw-expiry-"));
+    let time = 1000;
+    let hostTime = time;
+    const kernel = Kernel.create(dir, { taskId: "ap-1", domain: "finance", template: "test" }, {
+      registry: ToolRegistry.create([]), model: { next: async () => ({ finish: "sleep" }) },
+      requireProof: true, clock: () => hostTime,
+    });
+    const intentSeq = kernel.store.append("tool_intent", { tool: "send_vendor_email", args: {} }, "c1");
+    kernel.store.insertEffect({ callId: "c1", tool: "send_vendor_email", args: {}, risk: "write", replay: "unsafe", state: "PENDING_APPROVAL", attempts: 0, idempotencyKey: "k1", intentSeq });
+    kernel.store.insertOutbox({ id: "ob-x", callId: "c1", summary: "", expiresAt: 2000 });
+    const sent: any[] = [];
+    const { runtime, db } = setupRuntime({
+      approvers: { finance: ["lead"] }, clock: () => time,
+      fetch: (async (_url, init) => {
+        const event = JSON.parse(String(init?.body));
+        sent.push(event);
+        if (sent.length === 1) {
+          if (scenario === "lost-response" || scenario === "reject-flip") kernel.deliver(event);
+          throw new Error("connection lost");
+        }
+        const receipt = kernel.deliver(event);
+        return json({ ...receipt, decisionStatus: receipt.status, status: kernel.store.getTask().status });
+      }) as typeof fetch,
+    });
+    try {
+      db.insertApproval({ outboxId: "ob-x", domain: "finance", taskId: "ap-1", tool: "send_vendor_email", args: {}, summary: "", card: {}, createdAt: 1000, expiresAt: 2000, machine: null });
+      const card = (action: string) => ({ outTrackId: "ob-x", userId: "lead", callbackId: "cb-x", content: JSON.stringify({ cardPrivateData: { params: { action } } }) });
+      const action = scenario === "reject-flip" ? "reject" : "approve";
+      expect((await runtime.handleDingTalkStreamCard(card(action), "f1")).status).toBe(502);
+      if (action === "approve") expect(sent[0].payload.proof).toEqual(expect.any(String));
+      time = 3000;
+      hostTime = scenario === "slow-host" ? 1500 : time;
+      if (scenario === "reject-flip") {
+        const flipped = await runtime.handleDingTalkStreamCard(card("approve"), "f2");
+        expect(flipped).toMatchObject({ status: 409, body: { error: "DECISION_MISMATCH" } });
+        expect(sent).toHaveLength(1);
+      }
+      const result = await runtime.handleDingTalkStreamCard(card(action), "f3");
+      expect(sent[1].payload).not.toHaveProperty("proof");
+      if (scenario === "lost-request") {
+        expect(result).toMatchObject({ status: 410, body: { error: "OUTBOX_EXPIRED" } });
+        expect(db.getApproval("ob-x")!.status).toBe("EXPIRED");
+        expect(kernel.store.getOutbox("ob-x")!.status).toBe("EXPIRED");
+      } else if (scenario === "slow-host") {
+        expect(result).toMatchObject({ status: 409, body: { error: "MISSING_APPROVAL_PROOF" } });
+        expect(kernel.store.getOutbox("ob-x")!.status).toBe("PENDING");
+      } else {
+        const status = action === "approve" ? "APPROVED" : "REJECTED";
+        expect(result).toMatchObject({ status: 200, body: { duplicate: true, decision: status } });
+        expect(db.getApproval("ob-x")!.status).toBe(status);
+        expect(kernel.store.getOutbox("ob-x")!.status).toBe(status);
+      }
+      expect((await runtime.handleDingTalkStreamCard({ ...card("approve"), callbackId: "fresh" }, "f4")).status).toBe(410);
+    } finally {
+      db.close();
+      kernel.close();
+      rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+    }
   });
 });

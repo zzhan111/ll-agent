@@ -55,8 +55,10 @@ describe("SRE-Guard end to end (tech domain)", () => {
     expect(toolCalls(s, "read_file")).toBe(1);
 
     // reject with correction, do NOT auto-wake
-    const rej = await s.decide(ob1.id, "REJECTED", { note: "必须补单元测试并带工单号", resume: false });
-    expect(rej.body).toMatchObject({ ok: true, status: "SLEEPING", waitOn: { type: "external", ref: "resume" } });
+    const rej = await s.decide(ob1.id, "REJECTED", { requestId: "reject-receipt", note: "必须补单元测试并带工单号", resume: false });
+    expect(rej.body).toMatchObject({ ok: true, decisionStatus: "REJECTED", status: "SLEEPING", waitOn: { type: "external", ref: "resume" } });
+    const receipt = await s.decide(ob1.id, "REJECTED", { requestId: "reject-receipt" });
+    expect(receipt.body).toMatchObject({ ok: true, duplicate: true, decisionStatus: "REJECTED", status: "SLEEPING" });
     expect((await s.pendingOutbox("sre-1"))).toHaveLength(0);
 
     // write the rule into memory, then Resume
@@ -77,7 +79,7 @@ describe("SRE-Guard end to end (tech domain)", () => {
 
     // approve -> executes through the proxy exactly once
     const ok = await s.decide(ob2.id, "APPROVED");
-    expect(ok.body).toMatchObject({ ok: true, status: "DONE" });
+    expect(ok.body).toMatchObject({ ok: true, decisionStatus: "APPROVED", status: "DONE" });
     expect(world(s)).toHaveLength(1);
     expect(world(s)[0].payload.title).toContain("[SHOP-1234]");
     expect(world(s)[0].idem_key).toBe(`sre-1:${ob2.callId}`);
