@@ -89,6 +89,7 @@ GITEE_REPO=
 GITEE_API_BASE=https://gitee.com/api/v5
 GITEE_GIT_URL=
 GITEE_GIT_USERNAME=
+GITEE_ALLOWED_BRANCH_PREFIXES=ll/
 GITEE_AUTO_APPROVE_PR=disabled
 GIT_TOKEN=
 # docker sandbox: add -f docker-compose.sandbox.yml and set these

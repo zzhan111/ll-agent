@@ -7,7 +7,7 @@ node scripts/init-intranet-env.mjs
 ```
 该脚本自动生成强随机密钥及经 HKDF 域隔离派生的 `HOST_TOKEN_TECH` / `HOST_TOKEN_FINANCE`（写入 `.env`，权限 `600`）。`.env` 已被 `.dockerignore` 与 `.gitignore` 排除；若两者任一未排除 `.env`，脚本拒绝写入，避免密钥被 `COPY . .` 打进镜像。
 
-> **联调状态**：钉钉（`DINGTALK_MODE=live`、`FINANCE_DINGTALK_MODE=live`）和 Gitee（`GITEE_MODE=live`）的 live 适配器尚未在真实钉钉企业、真实 Gitee 仓库上联调过，字段解析按文档并做了容错。默认保持 `fixture`；按 [WINDOWS_E2E.md](./WINDOWS_E2E.md) B 段联调通过之前，不要接入真实业务群和生产代码仓库。docker 沙箱已在真实 Docker daemon（Linux）上跑通 `scripts/e2e-docker.mjs`。
+> **联调状态**：docker 沙箱（Linux 与 Windows Docker Desktop）及 Gitee live（`GITEE_MODE=live`，含候选提交推送、PR 创建/重复回填、审查/测试与合并、防 TOCTOU）均已在真实仓库跑通。钉钉 live（`DINGTALK_MODE=live`、`FINANCE_DINGTALK_MODE=live`）尚未在真实钉钉企业上联调过，默认保持 `fixture`；按 [WINDOWS_E2E.md](./WINDOWS_E2E.md) B 段联调通过之前，不要接入真实业务群。
 
 > **试点边界与延期前提**：当前只适合单机、小范围可信管理员内网试点。控制台的 memory/resume 等非审批写操作尚未按域隔离，也没有短期会话与即时吊销；向多部门操作员开放或跨非 TLS 内网访问之前必须补齐。钉钉 live 接入真实审批群之前，必须把卡片中的宿主核验结果（改动文件、候选提交）与沙箱自报检查结果分别标注，并补齐缺少 candidateSha 时的提醒；目前「proxy 记录」不代表检查由宿主独立执行。
 
@@ -35,24 +35,25 @@ node scripts/init-intranet-env.mjs
    - `GITEE_MODE=live`、`GITEE_OWNER`、`GITEE_REPO`、`GIT_TOKEN`（仅注入 `proxy-tech`）；可选 `GITEE_GIT_URL`（自建/私有 Gitee 克隆地址，默认按 `GITEE_API_BASE` 推导 `https://<host>/<owner>/<repo>.git`）与 `GITEE_GIT_USERNAME`（HTTP Basic 用户名，默认 `oauth2`，与 `GIT_TOKEN` 配对，不要填 `x-access-token`）
    - `LLM_MODE=openai`、`LLM_UPSTREAM=http://<内网模型网关>/v1`、`LLM_API_KEY`、`LLM_MODEL=qwen-max`。host 容器只在内部网络上，只能经 `llm-relay-tech` / `llm-relay-finance` 访问推理接口（`/chat/completions`、`/completions`、`/embeddings`、`/models`），API key 由 relay 注入，host 进程拿不到
 2. 候选提交同步、PR 创建与合并门禁：
-   - 每次在 `GITEE_MODE=live` + Docker 沙箱模式运行前，`proxy-tech` 先向 Gitee 执行 `git fetch --prune` 更新 `refs/remotes/origin/*`（不改动宿主机工作区），确保 `base_ref`（及默认当前分支）基于远端最新提交切出。
-   - `git_create_pr` 调用 Gitee `POST /pulls` 前，自动将 `candidateSha` 以非强推方式 `git push` 到目标源分支 `refs/heads/<branch>`；令牌通过 `GIT_CONFIG_*` 环境变量的 `http.<origin>/.extraHeader` 注入，关闭交互与凭据管理器弹窗（Windows 不会弹 GCM），不出现在 URL、命令行参数或错误日志中。
-   - 若同源/目标分支已存在打开的 PR，Gitee 返回 HTTP 400，proxy 会自动查询并回填该打开的 PR（避免幂等状态丢失时重试报 502）。
-   - `git_create_pr` 如实返回远端 PR 的 `headSha` 与 `headShaMatches`；当两者不一致时**故意仍成功返回 PR 编号与链接（`headShaMatches: false`）**，避免吞掉已建好的 PR 信息。真正的硬拦截在 `git_merge_pr`：合并前强制向 Gitee 拉取最新 head SHA，若与审批通过时的 `candidateSha` 不一致则以 `409 HEAD_SHA_MISMATCH` 拒绝合并。
-   - **Gitee 默认审查/测试门禁（HTTP 405）处理**：Gitee 仓库默认要求 1 名审查者 + 1 名测试者，直接调合并会返回 `405: 此 Pull Request 未通过设置的审查`。有两种配合方式：
-     - **方式一（推荐，默认配置）**：人类审批已在钉钉/控制台完成时，在 Gitee 仓库「管理 → Pull Requests 设置」中将「审查人数」与「测试人数」设为 `0`。
-     - **方式二（保留 Gitee 审查/测试计数时）**：显式开启 `GITEE_AUTO_APPROVE_PR=enabled`（默认 `disabled`，避免静默绕过团队原有的 Gitee 评审要求）。开启后，仅在人类审批通过 `git_merge_pr` 且校验 `state=open` 与 `head.sha === candidateSha` 后，proxy 按 PR 当前要求依次调用 `POST /pulls/:n/review` 与 `POST /pulls/:n/test`（`{"force":false}`），再执行 `PUT /pulls/:n/merge`；此时 `GIT_TOKEN` 账号需具备该仓库的审查/测试权限。
-3. **Gitee 仓库必须开启分支保护**（必做）：校验 head SHA 与调用 merge 是两次 API 请求，中间仍有很短的时间窗（TOCTOU）。
-   - **不要只设普通保护开关（`protected: true` / `PUT /branches/master/protection`）**：普通保护**不会拦截仓库所有者直接 push `master`**。
-   - 请通过 Gitee API 设置标准保护规则（`mode: "standard"` 必填）：
+   - 每次在 `GITEE_MODE=live` + Docker 沙箱模式运行前，`proxy-tech` 先向 Gitee 执行 `git fetch --prune --no-tags --no-recurse-submodules` 更新 `refs/remotes/origin/*`（不改动宿主机工作区）。此模式下 `base_ref` 只接受明确的分支名（省略时取本地检出分支名，拒绝 `HEAD`、commit SHA、tag 同名和 `refs/`/`origin/`），并严格解析为 `refs/remotes/origin/<branch>`，防止被远端同名分支劫持 `baseSha`。
+   - `git_create_pr` 只允许带白名单前缀（默认 `ll/`，可用 `GITEE_ALLOWED_BRANCH_PREFIXES` 配置且禁止空前缀）的分支名，拒绝主干及保护分支（`master`/`main`/`HEAD`/`develop`/`dev`）；推前校验 `candidateSha` 为完整 40/64 位小写 SHA 且来自本任务已完成的 `sandbox_jobs` 记录，并先确认目标 `base` 分支在远端存在，再以非强推方式 `git push --no-follow-tags` 到 `refs/heads/<branch>`。令牌通过 `GIT_CONFIG_*` 环境变量注入（屏蔽全局/系统 gitconfig 及 URL 作用域 `credential.<url>.helper`，禁用 `core.askPass` 与 GCM 弹窗），不出现在 URL、命令行参数或错误日志中；若推送失败或推送后建 PR 失败，`external_intents` 保留为 `OUTCOME_UNKNOWN` 不会当作零写入释放。
+   - 若 Gitee 明确返回重复 PR 错误（400/422），proxy 查询打开的 PR 并严格核对同仓库归属（`head.repo`、`head.label`）、`head.ref`、`base.ref`、`state=open`、`head.sha === candidateSha` 及结果唯一后才回填；外部 fork、SHA 不符或非重复类 4xx 一律按原错返回。
+   - `git_create_pr` 在新建 PR 成功时如实返回远端 `headSha` 与 `headShaMatches`；当两者不一致时**故意仍成功返回 PR 编号与链接（`headShaMatches: false`）**，避免吞掉已建好的 PR 信息。真正的硬拦截在 `git_merge_pr`：合并前强制向 Gitee 拉取最新 head SHA，若与审批通过时的 `candidateSha` 不一致则以 `409 HEAD_SHA_MISMATCH` 拒绝合并。
+   - **Gitee 默认审查/测试门禁（HTTP 405）处理**：Gitee 仓库默认要求 1 名审查者 + 1 名测试者，直接调合并会返回 `405: 此 Pull Request 未通过设置的审查`。
+     - **标准部署步骤（必做，默认配置）**：人类审批已在钉钉/控制台完成，请在 Gitee 仓库「管理 → Pull Requests 设置」中将「审查人数」与「测试人数」均设为 `0`，保持 `GITEE_AUTO_APPROVE_PR=disabled`（默认关闭）。
+     - **备选开关（仅当仓库必须保留 Gitee 审查/测试计数时）**：可显式设置 `GITEE_AUTO_APPROVE_PR=enabled`。**注意：打开后，机器人会在人类同意合并后使用其仓库管理员权限自动代过 Gitee 的审查与测试门禁**（审批卡片摘要也会显式提示此行为）。具体执行顺序为：`GET /pulls/:n` 校验 `state=open` 与 `head.sha === candidateSha` → 按 `assignees_number > 0` / `testers_number > 0` 依次调用 `POST /pulls/:n/review` 与 `POST /pulls/:n/test`（`{"force":false}`）→ **再次 `GET /pulls/:n` 复查 `state=open` 与 `head.sha === candidateSha`** → `PUT /pulls/:n/merge`。
+3. **Gitee 仓库必须开启分支保护**（必做）：校验 head SHA 与调用 merge 之间仍有很短的时间窗（TOCTOU）。
+   - **不要只设普通保护开关（`protected: true` / `PUT /branches/<branch>/protection`）**：普通保护**不会拦截仓库所有者直接 push**。
+   - 请通过 Gitee API 对**所有主干与发布分支**（若默认分支是 `main`，或有 `release/*`、`develop` 等受保护分支，须逐一设置）配置标准保护规则（`mode: "standard"` 必填）：
      ```bash
      curl -X PUT "https://gitee.com/api/v5/repos/<owner>/<repo>/branches/master/setting" \
        -H "Authorization: Bearer <admin-token>" \
        -H "Content-Type: application/json" \
        -d '{"wildcard":"master","pusher":"none","merger":"admin","mode":"standard"}'
      ```
-     - `pusher: "none"`：禁止任何人（含仓库所有者与机器人）直接推送 `master`，只能走 PR；
+     - `pusher: "none"`：禁止任何人（含仓库所有者与机器人）直接推送保护分支，只能走 PR；
      - `merger: "admin"`：只允许仓库管理员合并 PR；**`GIT_TOKEN` 所属机器人账号必须是该仓库的管理员（admin）**才能执行 `git_merge_pr`。
+   - **机器人管理员令牌托管边界**：因 `GIT_TOKEN` 具备仓库管理员权限（理论上可改保护规则），须使用专用机器人账号、仅授予单个目标仓库权限，并只注入 `proxy-tech` 容器，不得与个人账号令牌混用。
    - 同时建议对 PR 源分支（如 `ll/*`）限制只有 `GIT_TOKEN` 所属的机器人账号可推送，避免他人在审批与合并之间往 PR 分支追加提交。
 4. 沙箱（docker 模式）：叠加 overlay 启动
    ```bash

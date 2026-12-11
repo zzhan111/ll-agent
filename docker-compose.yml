@@ -66,6 +66,7 @@ services:
       GITEE_API_BASE: "${GITEE_API_BASE:-https://gitee.com/api/v5}"
       GITEE_GIT_URL: "${GITEE_GIT_URL:-}"
       GITEE_GIT_USERNAME: "${GITEE_GIT_USERNAME:-}"
+      GITEE_ALLOWED_BRANCH_PREFIXES: "${GITEE_ALLOWED_BRANCH_PREFIXES:-ll/}"
       GITEE_AUTO_APPROVE_PR: "${GITEE_AUTO_APPROVE_PR:-disabled}"
       GIT_TOKEN: "${GIT_TOKEN:-}"
       TECH_SANDBOX_MODE: fixture   # docker mode: add -f docker-compose.sandbox.yml
@@ -177,6 +178,7 @@ services:
       DINGTALK_FINANCE_APPROVAL_CONVERSATION: "${DINGTALK_FINANCE_APPROVAL_CONVERSATION:-}"
       TECH_APPROVERS: "${TECH_APPROVERS:-}"
       FINANCE_APPROVERS: "${FINANCE_APPROVERS:-}"
+      GITEE_AUTO_APPROVE_PR: "${GITEE_AUTO_APPROVE_PR:-disabled}"
     ports: ["${GATEWAY_BIND:-127.0.0.1}:4000:4000"]
     volumes: ["${LL_DATA_DIR:-./data}/gateway:/data"]
     networks: [edge, tech, finance]

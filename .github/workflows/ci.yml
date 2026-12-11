@@ -37,7 +37,10 @@ jobs:
       - name: Build console
         run: pnpm --filter @ll/console build
 
-      - name: Architecture, invariants & unit tests
+      - name: Unit tests
+        run: pnpm test
+
+      - name: Architecture & invariants
         run: node scripts/cockpit/build.mjs --strict
 
   docker-e2e:

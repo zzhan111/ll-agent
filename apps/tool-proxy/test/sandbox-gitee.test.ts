@@ -188,7 +188,7 @@ describe("Gitee live adapter & anti-TOCTOU merge gate (T19)", () => {
         const method = (init?.method ?? "GET").toUpperCase();
         requests.push(`${method} ${url}`);
         if (method === "GET" && String(url).includes("/pulls?")) {
-          return new Response(JSON.stringify([{ number: 12, title: "fix", html_url: "https://gitee.internal/acme/shop/pulls/12", head: { ref: "fix/1", sha: currentHeadSha } }]), { status: 200 });
+          return new Response(JSON.stringify([{ number: 12, title: "fix", html_url: "https://gitee.internal/acme/shop/pulls/12", head: { ref: "ll/fix-1", sha: currentHeadSha } }]), { status: 200 });
         }
         if (method === "POST" && String(url).endsWith("/pulls")) {
           return new Response(JSON.stringify({ number: 12, html_url: "https://gitee.internal/acme/shop/pulls/12", head: { sha: currentHeadSha } }), { status: 201 });
@@ -212,7 +212,7 @@ describe("Gitee live adapter & anti-TOCTOU merge gate (T19)", () => {
     });
 
     // 1. Create PR with valid approval proof
-    const createArgs = { title: "fix npe", branch: "fix/1", diff: "--- a\n+++ b", candidateSha: "sha-approved-111" };
+    const createArgs = { title: "fix npe", branch: "ll/fix-1", diff: "--- a\n+++ b", candidateSha: "sha-approved-111" };
     const pCreate = approvalProof(SECRET, {
       domain: "tech", taskId: "sre-1", outboxId: "ob-c", tool: "git_create_pr", args: createArgs, artifactHash: "sha-approved-111",
     });

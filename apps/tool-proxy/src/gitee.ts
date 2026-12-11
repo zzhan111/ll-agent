@@ -4,6 +4,7 @@ import {
   deriveGiteeGitUrl,
   gitRemoteAuthEnv,
   redactSecrets,
+  summarizeStderr,
   type ExecFn,
 } from "./sandbox.js";
 import { ToolError } from "./vault.js";
@@ -18,6 +19,7 @@ export interface GiteeAdapter {
     body?: string;
     diff?: string;
     candidateSha?: string;
+    taskId?: string;
     idemKey: string;
     now: number;
     token: string;
@@ -105,70 +107,140 @@ export interface LiveGiteeOptions {
   gitUsername?: string;
   /** Optional command executor (defaults to defaultExec). */
   exec?: ExecFn;
+  /** Allowed head branch prefixes for git_create_pr (defaults to ["ll/"]). Empty prefixes are refused. */
+  allowedBranchPrefixes?: string[];
   /**
    * When true, after human approval of git_merge_pr (and after verifying state=open and head.sha === candidateSha),
-   * proxy calls POST /pulls/:n/review and POST /pulls/:n/test (with {"force":false}) before PUT /merge.
+   * proxy calls POST /pulls/:n/review and POST /pulls/:n/test (with {"force":false}) before PUT /merge, then rechecks head.sha.
    * Defaults to false so Gitee's native review/test gate is not bypassed unless explicitly opted in.
    */
   autoApprovePr?: boolean;
 }
 
-async function readGiteeError(res: Response, token?: string): Promise<string> {
+const FORBIDDEN_PUSH_BRANCHES = new Set(["master", "main", "head", "develop", "dev"]);
+const FULL_SHA_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
+const SHORT_HEX_SHA_RE = /^[0-9a-f]{7,39}$/i;
+
+async function readGiteeError(res: Response, secrets: readonly string[] = []): Promise<string> {
   const raw = await res.text().catch(() => "");
   let detail = "";
   if (raw) {
+    const pick = (v: unknown): string =>
+      typeof v === "string" ? v.trim() : v && typeof v === "object" ? JSON.stringify(v) : "";
     try {
       const parsed = JSON.parse(raw) as any;
-      detail = String(parsed?.message ?? parsed?.error ?? "").trim();
+      detail = pick(parsed?.message) || pick(parsed?.error) || raw.trim();
     } catch {
       detail = raw.trim();
     }
   }
-  const clean = token ? redactSecrets(detail, [token]) : detail;
-  return clean.slice(0, 300);
+  return redactSecrets(detail, secrets).slice(0, 300);
 }
 
 const formatGiteeError = (action: string, status: number, reason: string) =>
   `${action} failed (${status})${reason ? `: ${reason}` : ""}`;
 
+function isDuplicatePrError(status: number, reason: string): boolean {
+  if (status !== 400 && status !== 422) return false;
+  return /(?:已存在|已经存在).*(?:Pull Request|PR)|存在相同.*(?:源分支|目标分支|Pull Request)|already exists.*(?:pull request|pr)|(?:pull request|pr).*already exists/i.test(
+    reason,
+  );
+}
+
+function matchesSameRepo(repoObj: any, owner: string, repo: string): boolean {
+  if (!repoObj || typeof repoObj !== "object") return false;
+  const expectedFull = `${owner}/${repo}`.toLowerCase();
+  const full = repoObj.full_name ?? repoObj.path_with_namespace;
+  if (typeof full === "string" && full.trim()) {
+    return full.trim().toLowerCase() === expectedFull;
+  }
+  const repoOwner = repoObj.namespace?.path ?? repoObj.owner?.login;
+  const repoName = repoObj.path ?? repoObj.name;
+  if (typeof repoOwner === "string" && typeof repoName === "string" && repoOwner.trim() && repoName.trim()) {
+    return repoOwner.trim().toLowerCase() === owner.toLowerCase() && repoName.trim().toLowerCase() === repo.toLowerCase();
+  }
+  return false;
+}
+
 export function createLiveGiteeAdapter(opts: LiveGiteeOptions): GiteeAdapter {
-  const apiBase = (opts.apiBase ?? "https://gitee.com/api/v5").replace(/\/+$/, "");
+  const apiBase = (opts.apiBase?.trim() || "https://gitee.com/api/v5").replace(/\/+$/, "");
   const doFetch = opts.fetch ?? fetch;
   const exec = opts.exec ?? defaultExec;
   const repoUrl = `${apiBase}/repos/${encodeURIComponent(opts.owner)}/${encodeURIComponent(opts.repo)}`;
   const gitRemoteUrl = opts.remoteUrl ?? deriveGiteeGitUrl(opts.owner, opts.repo, apiBase);
   const timeoutMs = opts.timeoutMs ?? 15_000;
+  const allowedPrefixes = opts.allowedBranchPrefixes ?? ["ll/"];
+  if (!allowedPrefixes.length || allowedPrefixes.some((p) => !p || !p.endsWith("/"))) {
+    throw new Error("allowedBranchPrefixes must be non-empty prefixes ending with '/'");
+  }
   const call = (url: string, init: RequestInit = {}) => doFetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
+  const tokenSecrets = (token?: string) => {
+    if (!token) return [];
+    const user = opts.gitUsername ?? "oauth2";
+    return [token, Buffer.from(`${user}:${token}`).toString("base64")];
+  };
 
-  async function pushCandidate(candidateSha: string, branch: string, token: string): Promise<void> {
+  async function pushCandidate(
+    candidateSha: string,
+    branch: string,
+    baseName: string,
+    token: string,
+    world: ProxyDb,
+    taskId?: string,
+  ): Promise<void> {
     if (!opts.repoRoot) return;
-    if (!/^[0-9a-f]{7,64}$/i.test(candidateSha)) {
-      throw new ToolError("BAD_ARGS", `invalid candidateSha for git push: ${JSON.stringify(candidateSha)}`, 400);
+    if (!FULL_SHA_RE.test(candidateSha)) {
+      throw new ToolError("BAD_ARGS", `candidateSha must be a full 40- or 64-character lowercase hex SHA, got ${JSON.stringify(candidateSha)}`, 400);
+    }
+    if (!taskId || !world.sandboxEvidence(taskId, candidateSha)) {
+      throw new ToolError(
+        "UNVERIFIED_CANDIDATE",
+        `candidateSha ${candidateSha} has no completed sandbox record for task ${taskId ?? "<missing>"}`,
+        403,
+      );
     }
     const baseGit = [
       "-c", "safe.directory=*", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
-      "-c", "core.excludesFile=/dev/null", "-c", "core.autocrlf=false",
+      "-c", "core.excludesFile=/dev/null", "-c", "core.autocrlf=false", "-c", "gc.auto=0",
       "-C", opts.repoRoot,
     ];
     const resolved = await exec("git", [...baseGit, "rev-parse", "--verify", "--quiet", "--end-of-options", `${candidateSha}^{commit}`]);
-    if (resolved.code !== 0) {
+    if (resolved.code !== 0 || resolved.stdout.trim() !== candidateSha) {
       throw new ToolError("CANDIDATE_NOT_FOUND", `candidate commit ${candidateSha} not found in local sandbox repo`, 400);
     }
-    const fullSha = resolved.stdout.trim();
     const { env: authEnv, secrets } = gitRemoteAuthEnv(gitRemoteUrl, token, opts.gitUsername);
-    const pushed = await exec("git", [...baseGit, "push", "--", gitRemoteUrl, `${fullSha}:refs/heads/${branch}`], {
+
+    // Verify the target base branch exists on remote before pushing anything to avoid orphan pushes on bad base.
+    const lsBase = await exec("git", [...baseGit, "ls-remote", "--heads", "--", gitRemoteUrl, `refs/heads/${baseName}`], {
+      env: authEnv,
+      timeoutMs: 60_000,
+    });
+    if (lsBase.timedOut) {
+      throw new ToolError("GIT_PUSH_FAILED", `git ls-remote for base ${baseName} timed out`, 504);
+    }
+    if (lsBase.code !== 0) {
+      const msg = summarizeStderr(redactSecrets(lsBase.stderr, secrets), 300);
+      throw new ToolError("GIT_PUSH_FAILED", `git ls-remote for base ${baseName} failed (${lsBase.code}): ${msg}`, 502);
+    }
+    if (!lsBase.stdout.trim()) {
+      throw new ToolError("BAD_ARGS", `target base branch ${JSON.stringify(baseName)} does not exist on remote`, 400);
+    }
+
+    const pushed = await exec("git", [...baseGit, "push", "--no-follow-tags", "--", gitRemoteUrl, `${candidateSha}:refs/heads/${branch}`], {
       env: authEnv,
       timeoutMs: 120_000,
     });
     if (pushed.timedOut) {
-      throw new ToolError("GIT_PUSH_FAILED", `git push to ${branch} timed out`, 504);
+      throw new ToolError("GIT_PUSH_FAILED", `git push to ${branch} timed out`, 504, false, true);
     }
     if (pushed.code !== 0) {
-      const msg = redactSecrets(pushed.stderr.slice(0, 300), secrets);
-      if (/non-fast-forward|fetch first|rejected|protected branch|cannot lock ref/i.test(msg)) {
-        throw new ToolError("GIT_PUSH_REJECTED", `git push to ${branch} rejected: ${msg}`, 409);
+      // Redact full stderr BEFORE matching rejection patterns or truncating (G-M1).
+      const fullStderr = redactSecrets(pushed.stderr, secrets);
+      const summary = summarizeStderr(fullStderr, 300);
+      if (/non-fast-forward|fetch first|! \[rejected\]|rejected|protected branch|cannot lock ref/i.test(fullStderr)) {
+        throw new ToolError("GIT_PUSH_REJECTED", `git push to ${branch} rejected: ${summary}`, 409, false, true);
       }
-      throw new ToolError("GIT_PUSH_FAILED", `git push to ${branch} failed (${pushed.code}): ${msg}`, 502);
+      throw new ToolError("GIT_PUSH_FAILED", `git push to ${branch} failed (${pushed.code}): ${summary}`, 502, false, true);
     }
   }
 
@@ -189,8 +261,12 @@ export function createLiveGiteeAdapter(opts: LiveGiteeOptions): GiteeAdapter {
         headers: token ? { authorization: `Bearer ${token}` } : {},
       });
       if (!r.ok) {
-        const reason = await readGiteeError(r, token);
-        throw new ToolError("GITEE_ERROR", formatGiteeError("gitee list PRs", r.status, reason), 502);
+        const reason = await readGiteeError(r, tokenSecrets(token));
+        throw new ToolError(
+          "GITEE_ERROR",
+          formatGiteeError("gitee list PRs", r.status, reason),
+          r.status >= 400 && r.status < 500 ? r.status : 502,
+        );
       }
       const list = (await r.json()) as any[];
       return {
@@ -204,15 +280,28 @@ export function createLiveGiteeAdapter(opts: LiveGiteeOptions): GiteeAdapter {
         })),
       };
     },
-    async createPullRequest({ title, branch, base, body, candidateSha, idemKey, now, token, world }) {
+    async createPullRequest({ title, branch, base, body, candidateSha, taskId, idemKey, now, token, world }) {
       const safeBranch = assertSafeBranchName(branch);
       const baseName = assertSafeBranchName(base ?? "master");
-      if (safeBranch === baseName) {
-        throw new ToolError("BAD_ARGS", `PR head branch must differ from base branch (${baseName})`, 400);
+      if (safeBranch === baseName || FORBIDDEN_PUSH_BRANCHES.has(safeBranch.toLowerCase())) {
+        throw new ToolError("BAD_ARGS", `refusing to use protected or base branch as PR head: ${JSON.stringify(safeBranch)}`, 400);
       }
+      if (!allowedPrefixes.some((p) => safeBranch.startsWith(p))) {
+        throw new ToolError(
+          "BAD_ARGS",
+          `PR branch ${JSON.stringify(safeBranch)} must start with an allowed prefix (${allowedPrefixes.join(", ")})`,
+          400,
+        );
+      }
+      if (candidateSha && SHORT_HEX_SHA_RE.test(candidateSha)) {
+        throw new ToolError("BAD_ARGS", `candidateSha must be a full commit SHA, not a short SHA: ${JSON.stringify(candidateSha)}`, 400);
+      }
+      let pushedRemote = false;
       if (candidateSha && opts.repoRoot) {
-        await pushCandidate(candidateSha, safeBranch, token);
+        await pushCandidate(candidateSha, safeBranch, baseName, token, world, taskId);
+        pushedRemote = true;
       }
+      const secrets = tokenSecrets(token);
       const r = await call(`${repoUrl}/pulls`, {
         method: "POST",
         headers: {
@@ -227,26 +316,34 @@ export function createLiveGiteeAdapter(opts: LiveGiteeOptions): GiteeAdapter {
         }),
       });
       if (!r.ok) {
-        const reason = await readGiteeError(r, token);
-        // Gitee returns 400 when an open PR with the same head/base already exists: look it up so retries recover
-        // even if the proxy's idempotency record was lost.
-        if (r.status === 400 || r.status === 422) {
-          const q = new URLSearchParams({ state: "open", head: safeBranch, base: baseName });
+        const reason = await readGiteeError(r, secrets);
+        // Only recover an existing open PR when Gitee explicitly reports a duplicate PR, and strictly verify
+        // same-repo ownership, head/base refs, state=open, head.sha === candidateSha, and uniqueness (G-B1).
+        if (isDuplicatePrError(r.status, reason)) {
+          const q = new URLSearchParams({ state: "open", head: safeBranch, base: baseName, per_page: "100" });
           const lookup = await call(`${repoUrl}/pulls?${q.toString()}`, {
             headers: { authorization: `Bearer ${token}` },
           }).catch(() => null);
           if (lookup?.ok) {
             const list = (await lookup.json().catch(() => [])) as any[];
-            const existing = Array.isArray(list)
-              ? list.find(
-                  (p) =>
-                    (!p?.state || p.state === "open") &&
-                    (p?.head?.ref === safeBranch || p?.head?.label === safeBranch || p?.head?.label === `${opts.owner}:${safeBranch}`) &&
-                    (!p?.base?.ref || p.base.ref === baseName),
-                )
-              : undefined;
-            if (existing) {
-              const result = formatPrResult(existing, candidateSha);
+            const matches = Array.isArray(list)
+              ? list.filter((p) => {
+                  if (p?.state !== "open") return false;
+                  if (p?.base?.ref !== baseName) return false;
+                  if (p?.head?.ref !== safeBranch) return false;
+                  if (!matchesSameRepo(p?.head?.repo, opts.owner, opts.repo)) return false;
+                  if (typeof p?.head?.label === "string" && p.head.label.includes(":")) {
+                    const idx = p.head.label.indexOf(":");
+                    const lblOwner = p.head.label.slice(0, idx);
+                    const lblRef = p.head.label.slice(idx + 1);
+                    if (lblOwner.toLowerCase() !== opts.owner.toLowerCase() || lblRef !== safeBranch) return false;
+                  }
+                  if (candidateSha && (typeof p?.head?.sha !== "string" || p.head.sha !== candidateSha)) return false;
+                  return true;
+                })
+              : [];
+            if (matches.length === 1) {
+              const result = formatPrResult(matches[0], candidateSha);
               world.record(idemKey, "git", "pull_request", { title, branch: safeBranch, ...result }, now);
               return result;
             }
@@ -256,6 +353,8 @@ export function createLiveGiteeAdapter(opts: LiveGiteeOptions): GiteeAdapter {
           "GITEE_ERROR",
           formatGiteeError("gitee create PR", r.status, reason),
           r.status >= 400 && r.status < 500 ? r.status : 502,
+          false,
+          pushedRemote,
         );
       }
       const data = (await r.json().catch(() => ({}))) as any;
@@ -264,47 +363,75 @@ export function createLiveGiteeAdapter(opts: LiveGiteeOptions): GiteeAdapter {
       return result;
     },
     async mergePullRequest({ prNumber, candidateSha, mergeMethod, idemKey, now, token, world }) {
+      if (SHORT_HEX_SHA_RE.test(candidateSha)) {
+        throw new ToolError("BAD_ARGS", `candidateSha must be a full commit SHA, not a short SHA: ${JSON.stringify(candidateSha)}`, 400);
+      }
+      const secrets = tokenSecrets(token);
       const prPath = `${repoUrl}/pulls/${encodeURIComponent(String(prNumber))}`;
-      const getRes = await call(prPath, {
-        headers: { authorization: `Bearer ${token}` },
-      });
-      if (!getRes.ok) {
-        const reason = await readGiteeError(getRes, token);
-        throw new ToolError("GITEE_ERROR", formatGiteeError(`gitee get PR #${prNumber}`, getRes.status, reason), getRes.status === 404 ? 404 : 502);
-      }
-      const pr = (await getRes.json().catch(() => ({}))) as any;
-      if (pr.state !== "open") throw new ToolError("PR_NOT_OPEN", `PR #${prNumber} is ${String(pr.state)}, not open`, 409);
-      const currentHead = pr.head?.sha;
-      if (!currentHead || currentHead !== candidateSha) {
-        throw new ToolError(
-          "HEAD_SHA_MISMATCH",
-          `PR #${prNumber} head sha ${String(currentHead)} != approved ${candidateSha}`,
-          409,
-        );
-      }
+      const fetchPr = async (keepIntent: boolean) => {
+        const getRes = await call(prPath, {
+          headers: { authorization: `Bearer ${token}` },
+        });
+        if (!getRes.ok) {
+          const reason = await readGiteeError(getRes, secrets);
+          throw new ToolError(
+            "GITEE_ERROR",
+            formatGiteeError(`gitee get PR #${prNumber}`, getRes.status, reason),
+            getRes.status >= 400 && getRes.status < 500 ? getRes.status : 502,
+            false,
+            keepIntent,
+          );
+        }
+        const pr = (await getRes.json().catch(() => ({}))) as any;
+        if (pr.state !== "open") throw new ToolError("PR_NOT_OPEN", `PR #${prNumber} is ${String(pr.state)}, not open`, 409, false, keepIntent);
+        const currentHead = pr.head?.sha;
+        if (!currentHead || currentHead !== candidateSha) {
+          throw new ToolError(
+            "HEAD_SHA_MISMATCH",
+            `PR #${prNumber} head sha ${String(currentHead)} != approved ${candidateSha}`,
+            409,
+            false,
+            keepIntent,
+          );
+        }
+        return pr;
+      };
+
+      const pr = await fetchPr(false);
+      let didMutate = false;
       if (opts.autoApprovePr) {
         const authJson = { "content-type": "application/json", authorization: `Bearer ${token}` };
-        if (pr.assignees_number !== 0) {
+        if (Number(pr.assignees_number) > 0) {
           const revRes = await call(`${prPath}/review`, { method: "POST", headers: authJson, body: JSON.stringify({ force: false }) });
           if (!revRes.ok) {
-            const reason = await readGiteeError(revRes, token);
+            const reason = await readGiteeError(revRes, secrets);
             throw new ToolError(
               "GITEE_ERROR",
               formatGiteeError(`gitee review PR #${prNumber}`, revRes.status, reason),
               revRes.status >= 400 && revRes.status < 500 ? revRes.status : 502,
+              false,
+              didMutate,
             );
           }
+          didMutate = true;
         }
-        if (pr.testers_number !== 0) {
+        if (Number(pr.testers_number) > 0) {
           const testRes = await call(`${prPath}/test`, { method: "POST", headers: authJson, body: JSON.stringify({ force: false }) });
           if (!testRes.ok) {
-            const reason = await readGiteeError(testRes, token);
+            const reason = await readGiteeError(testRes, secrets);
             throw new ToolError(
               "GITEE_ERROR",
               formatGiteeError(`gitee test PR #${prNumber}`, testRes.status, reason),
               testRes.status >= 400 && testRes.status < 500 ? testRes.status : 502,
+              false,
+              didMutate,
             );
           }
+          didMutate = true;
+        }
+        if (didMutate) {
+          // Re-verify PR state & head SHA after /review or /test before calling /merge to narrow TOCTOU (G-M4).
+          await fetchPr(true);
         }
       }
       const mergeRes = await call(`${prPath}/merge`, {
@@ -316,11 +443,13 @@ export function createLiveGiteeAdapter(opts: LiveGiteeOptions): GiteeAdapter {
         body: JSON.stringify({ merge_method: mergeMethod ?? "merge" }),
       });
       if (!mergeRes.ok) {
-        const reason = await readGiteeError(mergeRes, token);
+        const reason = await readGiteeError(mergeRes, secrets);
         throw new ToolError(
           "GITEE_ERROR",
           formatGiteeError(`gitee merge PR #${prNumber}`, mergeRes.status, reason),
           mergeRes.status >= 400 && mergeRes.status < 500 ? mergeRes.status : 502,
+          false,
+          didMutate,
         );
       }
       world.record(idemKey, "git", "merge", { prNumber, candidateSha }, now);

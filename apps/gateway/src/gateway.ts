@@ -86,6 +86,8 @@ export interface GatewayConfig {
   consoleCanApprove?: boolean;
   /** Per-domain console operator names allowed to approve (live). Unset = no per-operator check (dev). */
   consoleApprovers?: Partial<Record<Domain, string[]>>;
+  /** When true, git_merge_pr approval cards explicitly note that approving will auto-approve Gitee review/test gates. */
+  giteeAutoApprovePr?: boolean;
   log?: (msg: string) => void;
 }
 
@@ -500,20 +502,28 @@ export function createGatewayRuntime(cfg: GatewayConfig) {
    * host saw change, checks it recorded), never from tool args the model wrote. Proxy unreachable -> throws,
    * so the push fails and the kernel retries.
    */
-  async function machineFacts(domain: Domain, taskId: string, args: unknown): Promise<MachineFacts> {
+  async function machineFacts(domain: Domain, taskId: string, args: unknown): Promise<{ facts: MachineFacts; giteeAutoApprovePr: boolean }> {
     const sha = args && typeof args === "object" ? (args as Record<string, unknown>).candidateSha : undefined;
-    if (typeof sha !== "string" || !sha) return NO_MACHINE_FACTS;
+    if (typeof sha !== "string" || !sha) return { facts: NO_MACHINE_FACTS, giteeAutoApprovePr: false };
     const r = await callJson(`${trim(cfg.proxyUrls[domain])}/v1/_sandbox/${encodeURIComponent(taskId)}/${encodeURIComponent(sha)}`, {
       headers: { authorization: `Bearer ${cfg.adminToken}` },
     });
-    if (r.status === 404) return { ...NO_MACHINE_FACTS, artifactHash: sha, checksSummary: "⚠ 代理没有该 SHA 的沙箱检查记录，产物未经机器验证" };
+    if (r.status === 404) {
+      return {
+        facts: { ...NO_MACHINE_FACTS, artifactHash: sha, checksSummary: "⚠ 代理没有该 SHA 的沙箱检查记录，产物未经机器验证" },
+        giteeAutoApprovePr: false,
+      };
+    }
     if (r.status !== 200) throw new Error(`tool-proxy sandbox lookup ${r.status}`);
     const checks = r.body?.checks;
     return {
-      artifactHash: sha,
-      affectedPaths: Array.isArray(r.body?.changedFiles) ? r.body.changedFiles.map(String) : null,
-      checksSummary: checks ? `${String(checks.summary ?? "")}（${Number(checks.rounds)} 轮，proxy 记录）` : null,
-      rollbackHint: typeof r.body?.baseSha === "string" ? `git revert 该合并提交，或回到基线 ${r.body.baseSha.slice(0, 12)}` : null,
+      facts: {
+        artifactHash: sha,
+        affectedPaths: Array.isArray(r.body?.changedFiles) ? r.body.changedFiles.map(String) : null,
+        checksSummary: checks ? `${String(checks.summary ?? "")}（${Number(checks.rounds)} 轮，proxy 记录）` : null,
+        rollbackHint: typeof r.body?.baseSha === "string" ? `git revert 该合并提交，或回到基线 ${r.body.baseSha.slice(0, 12)}` : null,
+      },
+      giteeAutoApprovePr: Boolean(r.body?.giteeAutoApprovePr),
     };
   }
 
@@ -591,25 +601,33 @@ export function createGatewayRuntime(cfg: GatewayConfig) {
     const t = now();
     const expiresAt = typeof ob.expiresAt === "number" ? ob.expiresAt : t + approvalTtlMs;
     let machine: MachineFacts = NO_MACHINE_FACTS;
+    let autoApproveNotice = Boolean(cfg.giteeAutoApprovePr);
     if (!db.getApproval(ob.id)) {
       try {
-        machine = await machineFacts(b.domain, b.taskId, ob.args);
+        const looked = await machineFacts(b.domain, b.taskId, ob.args);
+        machine = looked.facts;
+        autoApproveNotice = autoApproveNotice || looked.giteeAutoApprovePr;
       } catch (e) {
         log(`[gateway] machine facts for ${ob.id} unavailable: ${errMsg(e)}`);
         return c.json({ ok: false, error: "PROXY_UNAVAILABLE", message: errMsg(e) }, 502);
       }
     }
+    const rawSummary = ob.summary ?? "";
+    const summary =
+      b.domain === "tech" && ob.tool === "git_merge_pr" && autoApproveNotice
+        ? `${rawSummary ? `${rawSummary}；` : ""}⚠ 已开启 GITEE_AUTO_APPROVE_PR：同意合并将同时用机器人管理员权限代过 Gitee 审查与测试门禁`
+        : rawSummary;
     const card = renderDingTalkApprovalCard({
       outboxId: ob.id,
       domain: b.domain,
       taskId: b.taskId,
       tool: ob.tool,
       args: ob.args,
-      summary: ob.summary ?? "",
+      summary,
       expiresAt,
       ...machine,
     });
-    const inserted = db.insertApproval({ outboxId: ob.id, domain: b.domain, taskId: b.taskId, tool: ob.tool, args: ob.args, summary: ob.summary ?? "", card, createdAt: t, expiresAt, machine });
+    const inserted = db.insertApproval({ outboxId: ob.id, domain: b.domain, taskId: b.taskId, tool: ob.tool, args: ob.args, summary, card, createdAt: t, expiresAt, machine });
     if (inserted) db.pushIm({ channel: "dingtalk", kind: "approval_card", toUser: APPROVER_BY_DOMAIN[b.domain as Domain], payload: card, createdAt: t });
     const row = db.getApproval(ob.id)!;
     let cardRef = row.cardRef ?? `card-${ob.id}`;

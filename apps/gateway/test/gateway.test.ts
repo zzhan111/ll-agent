@@ -543,3 +543,23 @@ describe("demo triggers", () => {
     expect((await post("/api/demo/finance", {})).status).toBe(401);
   });
 });
+
+describe("git_merge_pr approval card transparency for GITEE_AUTO_APPROVE_PR (G-M4)", () => {
+  it("notes auto-approval of Gitee review/test gates on git_merge_pr approval cards when enabled", async () => {
+    const { post, api } = setup({ giteeAutoApprovePr: true });
+    const r = await post(
+      "/internal/approvals",
+      {
+        domain: "tech",
+        taskId: "sre-auto-1",
+        outbox: { id: "ob-merge-auto", tool: "git_merge_pr", args: { pr_number: 7, candidateSha: "a".repeat(40) }, summary: "合并 PR #7" },
+      },
+      { authorization: `Bearer ${TOKENS.internal}` },
+    );
+    expect(r.status).toBe(200);
+    const list = await (await api("/api/approvals?status=PENDING")).json();
+    const row = list.find((a: any) => a.outboxId === "ob-merge-auto");
+    expect(row.summary).toContain("GITEE_AUTO_APPROVE_PR");
+    expect(row.card.cardData.cardParamMap.summary).toContain("代过 Gitee 审查与测试门禁");
+  });
+});

@@ -6,6 +6,7 @@ export interface ProxyEnvConfig {
   domain: Domain;
   giteeLive: boolean;
   giteeAutoApprovePr: boolean;
+  giteeAllowedBranchPrefixes: string[];
   sandboxDocker: boolean;
   ledgerLive: boolean;
   dingtalkLive: boolean;
@@ -57,6 +58,19 @@ export function resolveProxyEnv(env: Env): ProxyEnvConfig {
     const u = new URL(env.GITEE_GIT_URL.trim());
     if (u.protocol !== "http:" && u.protocol !== "https:") throw new Error(`GITEE_GIT_URL must use http(s): ${u.protocol}`);
     if (u.username || u.password) throw new Error("GITEE_GIT_URL must not embed credentials");
+    if (u.search || u.hash) throw new Error("GITEE_GIT_URL must not contain query or fragment");
+  }
+  const rawPrefixes = env.GITEE_ALLOWED_BRANCH_PREFIXES?.trim();
+  const giteeAllowedBranchPrefixes = rawPrefixes
+    ? rawPrefixes.split(",").map((s) => s.trim())
+    : ["ll/"];
+  if (domain === "tech") {
+    if (giteeAllowedBranchPrefixes.length === 0) throw new Error("GITEE_ALLOWED_BRANCH_PREFIXES must not be empty");
+    for (const p of giteeAllowedBranchPrefixes) {
+      if (!p || !p.endsWith("/") || p.startsWith("/") || p.startsWith("-") || p.startsWith("refs/") || /[\x00-\x20\x7f\\~^:?*[]|\.\.|@\{/.test(p)) {
+        throw new Error(`GITEE_ALLOWED_BRANCH_PREFIXES entry must be a non-empty branch prefix ending with "/": ${JSON.stringify(p)}`);
+      }
+    }
   }
 
   const mockFallback =
@@ -64,5 +78,5 @@ export function resolveProxyEnv(env: Env): ProxyEnvConfig {
       ? ["SENTRY_TOKEN", ...(giteeLive ? [] : ["GIT_TOKEN"])]
       : // there is no live ERP integration (write-offs are recorded locally), so its key may stay a mock
         ["ERP_API_KEY", ...(dingtalkLive ? [] : ["DINGTALK_APP_KEY", "DINGTALK_APP_SECRET"])];
-  return { domain, giteeLive, giteeAutoApprovePr, sandboxDocker, ledgerLive, dingtalkLive, mockFallback };
+  return { domain, giteeLive, giteeAutoApprovePr, giteeAllowedBranchPrefixes, sandboxDocker, ledgerLive, dingtalkLive, mockFallback };
 }

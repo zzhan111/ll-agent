@@ -24,8 +24,9 @@ const internalToken = process.env.INTERNAL_TOKEN ?? "dev-internal-token";
 const db = new ProxyDb(process.env.PROXY_DB ?? `./data/proxy-${domain}.sqlite`);
 const vault = Vault.fromEnv(domain, env, { mockFallback: conf.mockFallback });
 
+const giteeApiBase = env.GITEE_API_BASE?.trim() || undefined;
 const giteeGitUrl = conf.giteeLive
-  ? env.GITEE_GIT_URL?.trim() || deriveGiteeGitUrl(env.GITEE_OWNER!, env.GITEE_REPO!, env.GITEE_API_BASE)
+  ? env.GITEE_GIT_URL?.trim() || deriveGiteeGitUrl(env.GITEE_OWNER!, env.GITEE_REPO!, giteeApiBase)
   : undefined;
 const giteeGitUsername = env.GITEE_GIT_USERNAME?.trim() || undefined;
 
@@ -66,11 +67,12 @@ const gitee = conf.giteeLive
   ? createLiveGiteeAdapter({
       owner: env.GITEE_OWNER!,
       repo: env.GITEE_REPO!,
-      apiBase: env.GITEE_API_BASE,
+      apiBase: giteeApiBase,
       repoRoot: env.SANDBOX_REPO_ROOT?.trim() || undefined,
       remoteUrl: giteeGitUrl,
       gitUsername: giteeGitUsername,
       autoApprovePr: conf.giteeAutoApprovePr,
+      allowedBranchPrefixes: conf.giteeAllowedBranchPrefixes,
     })
   : undefined;
 
@@ -89,6 +91,7 @@ const app = createProxyApp({
   adminToken: process.env.ADMIN_TOKEN ?? "dev-admin-token",
   sandbox,
   gitee,
+  giteeAutoApprovePr: conf.giteeAutoApprovePr,
   financeLedger,
   dingtalkSender,
   timers: {

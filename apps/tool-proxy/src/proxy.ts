@@ -42,6 +42,8 @@ export interface ProxyConfig {
   clock?: () => number;
   /** An IN_FLIGHT record older than this is treated as a dead attempt and re-executed. */
   inflightTimeoutMs?: number;
+  /** Whether live Gitee merge auto-approves review/test gates (surfaced to gateway approval cards). */
+  giteeAutoApprovePr?: boolean;
   extraTools?: ProxyTool[];
   sandbox?: SandboxRunner;
   gitee?: GiteeAdapter;
@@ -185,7 +187,15 @@ export function createProxyApp(cfg: ProxyConfig) {
     }
     let text = JSON.stringify(payload);
     let outcome = status === 200 ? "OK" : "ERROR";
-    if (vault.values().some((s) => text.includes(s))) {
+    const hasSecretLeak =
+      vault.values().some((s) => {
+        if (text.includes(s)) return true;
+        const enc = encodeURIComponent(s);
+        if (enc !== s && text.includes(enc)) return true;
+        const b64 = Buffer.from(`oauth2:${s}`, "utf8").toString("base64");
+        return text.includes(b64);
+      }) || /\bAuthorization\s*:\s*(?:Basic|Bearer)\s+(?!\[redacted\])[A-Za-z0-9+/_=-]{8,}/i.test(text);
+    if (hasSecretLeak) {
       outcome = "SECRET_LEAK_BLOCKED";
       status = 500;
       text = JSON.stringify({ ok: false, error: { code: "SECRET_LEAK_BLOCKED", message: "response contained a vault secret" } });
@@ -211,7 +221,7 @@ export function createProxyApp(cfg: ProxyConfig) {
   app.get("/v1/_sandbox/:taskId/:sha", (c) => {
     if (!tokenEquals(bearer(c), cfg.adminToken)) return err(c, 401, "UNAUTHENTICATED", "admin token required");
     const ev = cfg.db.sandboxEvidence(c.req.param("taskId"), c.req.param("sha"));
-    return ev ? c.json({ ok: true, ...ev }) : err(c, 404, "NOT_FOUND", "no finished sandbox job for this task and sha");
+    return ev ? c.json({ ok: true, ...ev, giteeAutoApprovePr: Boolean(cfg.giteeAutoApprovePr) }) : err(c, 404, "NOT_FOUND", "no finished sandbox job for this task and sha");
   });
 
   return app;
