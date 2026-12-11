@@ -1,0 +1,110 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != format('refs/heads/{0}', github.event.repository.default_branch) }}
+
+jobs:
+  verify:
+    name: Typecheck, Arch & Unit Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Build console
+        run: pnpm --filter @ll/console build
+
+      - name: Architecture, invariants & unit tests
+        run: node scripts/cockpit/build.mjs --strict
+
+  docker-e2e:
+    name: Docker Sandbox E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      COMPOSE_FILES: -f docker-compose.yml -f docker-compose.sandbox.yml -f docker-compose.e2e.yml
+      E2E_ENV: ${{ runner.temp }}/e2e.env
+      E2E_REPO: ${{ runner.temp }}/sandbox-repo
+      E2E_DATA: ${{ runner.temp }}/data
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Prepare sandbox repo and env
+        run: |
+          mkdir -p "$E2E_REPO/src" "$E2E_REPO/docs" "$E2E_DATA"
+          printf 'export const a = 1;\n' > "$E2E_REPO/src/a.mjs"
+          printf '{"inv":1}\n' > "$E2E_REPO/docs/invariants.json"
+          git -C "$E2E_REPO" init -b main
+          git -C "$E2E_REPO" add -A
+          git -C "$E2E_REPO" -c user.name=ci -c user.email=ci@local commit -qm init
+
+          node scripts/init-intranet-env.mjs --out "$E2E_ENV" --force
+          grep -v -E '^(SANDBOX_REPO_HOST_DIR|DOCKER_SOCKET_GID|LL_UID|LL_GID|LL_DATA_DIR|CONSOLE_ORIGINS)=' "$E2E_ENV" > "$E2E_ENV.tmp"
+          {
+            cat "$E2E_ENV.tmp"
+            printf 'SANDBOX_REPO_HOST_DIR=%s\n' "$E2E_REPO"
+            printf 'DOCKER_SOCKET_GID=%s\n' "$(stat -c %g /var/run/docker.sock)"
+            printf 'LL_UID=%s\n' "$(id -u)"
+            printf 'LL_GID=%s\n' "$(id -g)"
+            printf 'LL_DATA_DIR=%s\n' "$E2E_DATA"
+            printf 'CONSOLE_ORIGINS=http://127.0.0.1:5173\n'
+          } > "$E2E_ENV"
+          chmod 600 "$E2E_ENV"
+          rm -f "$E2E_ENV.tmp"
+
+      - name: Start compose stack
+        run: |
+          docker compose --env-file "$E2E_ENV" $COMPOSE_FILES up -d --build
+          for i in $(seq 1 60); do
+            if curl -sf http://127.0.0.1:4101/health >/dev/null \
+              && curl -sf http://127.0.0.1:4000/health >/dev/null \
+              && curl -sf http://127.0.0.1:5173 >/dev/null; then
+              echo "Stack ready after ${i}s"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "Stack failed to become ready"
+          docker compose --env-file "$E2E_ENV" $COMPOSE_FILES ps -a
+          docker compose --env-file "$E2E_ENV" $COMPOSE_FILES logs --tail=80
+          exit 1
+
+      - name: Run Docker sandbox E2E
+        run: node scripts/e2e-docker.mjs --env-file "$E2E_ENV"
+
+      - name: Dump logs on failure
+        if: failure()
+        run: |
+          docker compose --env-file "$E2E_ENV" $COMPOSE_FILES ps -a
+          docker compose --env-file "$E2E_ENV" $COMPOSE_FILES logs --tail=80
+
+      - name: Tear down compose stack
+        if: always()
+        run: docker compose --env-file "$E2E_ENV" $COMPOSE_FILES down -v --remove-orphans
