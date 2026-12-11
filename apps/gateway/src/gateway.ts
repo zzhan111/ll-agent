@@ -511,7 +511,7 @@ export function createGatewayRuntime(cfg: GatewayConfig) {
     if (r.status === 404) {
       return {
         facts: { ...NO_MACHINE_FACTS, artifactHash: sha, checksSummary: "⚠ 代理没有该 SHA 的沙箱检查记录，产物未经机器验证" },
-        giteeAutoApprovePr: false,
+        giteeAutoApprovePr: Boolean(r.body?.giteeAutoApprovePr),
       };
     }
     if (r.status !== 200) throw new Error(`tool-proxy sandbox lookup ${r.status}`);

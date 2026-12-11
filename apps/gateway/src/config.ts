@@ -47,6 +47,10 @@ export function parseConsoleUsers(v?: string): Record<string, string> {
 export function resolveGatewayEnv(env: Env): GatewayEnvConfig {
   const mode = (env.DINGTALK_MODE ?? "fixture").trim();
   if (mode !== "fixture" && mode !== "live") throw new Error(`DINGTALK_MODE must be fixture|live, got "${mode}"`);
+  const autoApproveRaw = (env.GITEE_AUTO_APPROVE_PR ?? "disabled").trim() || "disabled";
+  if (autoApproveRaw !== "disabled" && autoApproveRaw !== "enabled") {
+    throw new Error(`GITEE_AUTO_APPROVE_PR must be disabled|enabled, got "${autoApproveRaw}"`);
+  }
   const dingtalkLive = mode === "live";
   const conf: GatewayEnvConfig = {
     dingtalkLive,
@@ -67,7 +71,7 @@ export function resolveGatewayEnv(env: Env): GatewayEnvConfig {
     consoleToken: dingtalkLive ? undefined : env.CONSOLE_TOKEN || "dev-console-token",
     consoleOrigins: parseCsvEnv(env.CONSOLE_ORIGINS),
     consoleDemo: dingtalkLive ? env.CONSOLE_DEMO === "enabled" : env.CONSOLE_DEMO !== "disabled",
-    giteeAutoApprovePr: env.GITEE_AUTO_APPROVE_PR?.trim() === "enabled",
+    giteeAutoApprovePr: autoApproveRaw === "enabled",
   };
   if (!dingtalkLive) return conf;
 

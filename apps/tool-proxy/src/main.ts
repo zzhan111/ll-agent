@@ -92,6 +92,7 @@ const app = createProxyApp({
   sandbox,
   gitee,
   giteeAutoApprovePr: conf.giteeAutoApprovePr,
+  gitUsername: giteeGitUsername,
   financeLedger,
   dingtalkSender,
   timers: {

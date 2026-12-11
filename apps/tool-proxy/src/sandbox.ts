@@ -351,6 +351,28 @@ export function assertSafeBranchName(branch: string): string {
   return branch;
 }
 
+/** Validates a branch prefix allowlist entry (non-empty, ends with "/", and forms valid git refs). */
+export function assertSafeBranchPrefix(prefix: string): string {
+  if (!prefix || !prefix.endsWith("/")) {
+    throw new ToolError("BAD_ARGS", `branch prefix must be non-empty and end with "/": ${JSON.stringify(prefix)}`, 400);
+  }
+  try {
+    assertSafeBranchName(`${prefix}x`);
+  } catch {
+    throw new ToolError("BAD_ARGS", `unsafe branch prefix: ${JSON.stringify(prefix)}`, 400);
+  }
+  return prefix;
+}
+
+/** Checks whether `git ls-remote` output contains an exact match for `expectedRef` (avoids tail-suffix matching). */
+export function lsRemoteHasExactRef(stdout: string, expectedRef: string): boolean {
+  return stdout
+    .split(/\r?\n/)
+    .some((line) => line.split("\t")[1]?.trim() === expectedRef);
+}
+
+const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
 /** Derives a credential-free HTTPS Git URL from a Gitee API base URL and owner/repo. */
 export function deriveGiteeGitUrl(owner: string, repo: string, apiBase?: string): string {
   const raw = apiBase?.trim() || "https://gitee.com/api/v5";
@@ -377,11 +399,16 @@ export function redactSecrets(text: string, secrets: readonly string[]): string 
     if (!s) continue;
     out = out.split(s).join("[redacted]");
     const enc = encodeURIComponent(s);
-    if (enc !== s) out = out.split(enc).join("[redacted]");
+    if (enc !== s) {
+      // Case-insensitive match so lowercase percent-encoding (%2b/%2f) from proxies is also scrubbed (G2-M2).
+      out = out.replace(new RegExp(escapeRegExp(enc), "gi"), "[redacted]");
+    }
   }
-  out = out.replace(/(https?:\/\/)([^/\s:@]+):([^/\s@]+)@/gi, "$1[redacted]@");
+  // Scrub both user:pass@ and single-segment token@ URL userinfo.
+  out = out.replace(/(https?:\/\/)([^/\s@]+)@/gi, "$1[redacted]@");
   out = out.replace(/([?&](?:access_token|private_token|token)=)[^&\s"'<>]+/gi, "$1[redacted]");
-  out = out.replace(/(\bAuthorization\s*:\s*(?:Basic|Bearer)\s+)\S+/gi, "$1[redacted]");
+  // Cover both plain headers (Authorization: Bearer ...) and JSON pairs ("Authorization":"Bearer ...").
+  out = out.replace(/(\bAuthorization"?\s*:\s*"?(?:Basic|Bearer)\s+)[^\s"',}\]]+/gi, "$1[redacted]");
   return out;
 }
 
@@ -766,7 +793,7 @@ export function createDockerSandboxDriver(opts: DockerSandboxOptions): SandboxDr
               400,
             );
           }
-          if (rawRef.startsWith("refs/") || rawRef.startsWith("origin/") || /^[0-9a-f]{7,64}$/i.test(rawRef)) {
+          if (rawRef.startsWith("refs/") || rawRef.startsWith("origin/") || /^[0-9a-f]{4,64}$/i.test(rawRef)) {
             throw new ToolError(
               "BAD_ARGS",
               `base_ref ${JSON.stringify(rawRef)} must be an explicit branch name in remote-sync mode (not a SHA, tag, or full ref)`,
@@ -792,6 +819,27 @@ export function createDockerSandboxDriver(opts: DockerSandboxOptions): SandboxDr
 
         const token = opts.remoteSync.getToken();
         const { env: authEnv, secrets } = gitRemoteAuthEnv(opts.remoteSync.remoteUrl, token, opts.remoteSync.username);
+        // Because fetch uses --no-tags, also check remote tags directly so newly created remote tags cannot be
+        // hijacked by a same-named remote branch (G2-M1).
+        if (input.baseRef !== undefined) {
+          const lsTag = await exec(
+            "git",
+            [...hardenedGit, "ls-remote", "--tags", "--", opts.remoteSync.remoteUrl, `refs/tags/${branchToSync}`],
+            { env: authEnv, timeoutMs: 60_000 },
+          );
+          if (lsTag.timedOut) throw new ToolError("SANDBOX_TIMEOUT", "git ls-remote --tags timed out", 504, true);
+          if (lsTag.code !== 0) {
+            const msg = summarizeStderr(redactSecrets(lsTag.stderr, secrets), 300);
+            throw new ToolError("SANDBOX_HOST_ERROR", `git ls-remote --tags failed (${lsTag.code}): ${msg}`, 502, true);
+          }
+          if (lsRemoteHasExactRef(lsTag.stdout, `refs/tags/${branchToSync}`)) {
+            throw new ToolError(
+              "BAD_ARGS",
+              `base_ref ${JSON.stringify(branchToSync)} collides with a remote tag name; pass a branch name only`,
+              400,
+            );
+          }
+        }
         const fetched = await exec(
           "git",
           [

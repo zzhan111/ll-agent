@@ -1,3 +1,4 @@
+import { assertSafeBranchPrefix } from "./sandbox.js";
 import type { Domain } from "./tools.js";
 
 type Env = Record<string, string | undefined>;
@@ -67,8 +68,10 @@ export function resolveProxyEnv(env: Env): ProxyEnvConfig {
   if (domain === "tech") {
     if (giteeAllowedBranchPrefixes.length === 0) throw new Error("GITEE_ALLOWED_BRANCH_PREFIXES must not be empty");
     for (const p of giteeAllowedBranchPrefixes) {
-      if (!p || !p.endsWith("/") || p.startsWith("/") || p.startsWith("-") || p.startsWith("refs/") || /[\x00-\x20\x7f\\~^:?*[]|\.\.|@\{/.test(p)) {
-        throw new Error(`GITEE_ALLOWED_BRANCH_PREFIXES entry must be a non-empty branch prefix ending with "/": ${JSON.stringify(p)}`);
+      try {
+        assertSafeBranchPrefix(p);
+      } catch (e) {
+        throw new Error(`GITEE_ALLOWED_BRANCH_PREFIXES entry invalid: ${(e as Error).message}`);
       }
     }
   }

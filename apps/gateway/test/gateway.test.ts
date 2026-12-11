@@ -544,7 +544,7 @@ describe("demo triggers", () => {
   });
 });
 
-describe("git_merge_pr approval card transparency for GITEE_AUTO_APPROVE_PR (G-M4)", () => {
+describe("git_merge_pr approval card transparency for GITEE_AUTO_APPROVE_PR (G-M4, G2-S1)", () => {
   it("notes auto-approval of Gitee review/test gates on git_merge_pr approval cards when enabled", async () => {
     const { post, api } = setup({ giteeAutoApprovePr: true });
     const r = await post(
@@ -561,5 +561,42 @@ describe("git_merge_pr approval card transparency for GITEE_AUTO_APPROVE_PR (G-M
     const row = list.find((a: any) => a.outboxId === "ob-merge-auto");
     expect(row.summary).toContain("GITEE_AUTO_APPROVE_PR");
     expect(row.card.cardData.cardParamMap.summary).toContain("代过 Gitee 审查与测试门禁");
+  });
+
+  it("still surfaces GITEE_AUTO_APPROVE_PR when tool-proxy /v1/_sandbox returns 404 with giteeAutoApprovePr: true", async () => {
+    const { post, api } = setup({
+      giteeAutoApprovePr: false,
+      fetch: (async (input: any) => {
+        if (String(input).includes("/v1/_sandbox/")) {
+          return new Response(JSON.stringify({ ok: false, error: { code: "NOT_FOUND" }, giteeAutoApprovePr: true }), {
+            status: 404,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
+      }) as typeof fetch,
+    });
+    const r = await post(
+      "/internal/approvals",
+      {
+        domain: "tech",
+        taskId: "sre-auto-404",
+        outbox: { id: "ob-merge-404", tool: "git_merge_pr", args: { pr_number: 9, candidateSha: "b".repeat(40) }, summary: "合并 PR #9" },
+      },
+      { authorization: `Bearer ${TOKENS.internal}` },
+    );
+    expect(r.status).toBe(200);
+    const list = await (await api("/api/approvals?status=PENDING")).json();
+    const row = list.find((a: any) => a.outboxId === "ob-merge-404");
+    expect(row.summary).toContain("GITEE_AUTO_APPROVE_PR");
+    expect(row.card.cardData.cardParamMap.summary).toContain("代过 Gitee 审查与测试门禁");
+  });
+
+  it("rejects invalid GITEE_AUTO_APPROVE_PR values in gateway config", async () => {
+    const { resolveGatewayEnv } = await import("../src/config.js");
+    expect(() => resolveGatewayEnv({ GITEE_AUTO_APPROVE_PR: "yes" })).toThrow(/GITEE_AUTO_APPROVE_PR must be/);
+    expect(resolveGatewayEnv({ GITEE_AUTO_APPROVE_PR: "enabled" }).giteeAutoApprovePr).toBe(true);
+    expect(resolveGatewayEnv({ GITEE_AUTO_APPROVE_PR: "disabled" }).giteeAutoApprovePr).toBe(false);
+    expect(resolveGatewayEnv({}).giteeAutoApprovePr).toBe(false);
   });
 });

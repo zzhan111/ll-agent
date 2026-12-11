@@ -44,6 +44,8 @@ export interface ProxyConfig {
   inflightTimeoutMs?: number;
   /** Whether live Gitee merge auto-approves review/test gates (surfaced to gateway approval cards). */
   giteeAutoApprovePr?: boolean;
+  /** Optional custom Basic auth username (GITEE_GIT_USERNAME) so T9 leak guard also catches base64(user:token). */
+  gitUsername?: string;
   extraTools?: ProxyTool[];
   sandbox?: SandboxRunner;
   gitee?: GiteeAdapter;
@@ -187,14 +189,19 @@ export function createProxyApp(cfg: ProxyConfig) {
     }
     let text = JSON.stringify(payload);
     let outcome = status === 200 ? "OK" : "ERROR";
+    const textLower = text.toLowerCase();
+    const basicUsers = new Set(["oauth2", ...(cfg.gitUsername ? [cfg.gitUsername] : [])]);
     const hasSecretLeak =
       vault.values().some((s) => {
         if (text.includes(s)) return true;
         const enc = encodeURIComponent(s);
-        if (enc !== s && text.includes(enc)) return true;
-        const b64 = Buffer.from(`oauth2:${s}`, "utf8").toString("base64");
-        return text.includes(b64);
-      }) || /\bAuthorization\s*:\s*(?:Basic|Bearer)\s+(?!\[redacted\])[A-Za-z0-9+/_=-]{8,}/i.test(text);
+        if (enc !== s && textLower.includes(enc.toLowerCase())) return true;
+        if (text.includes(Buffer.from(s, "utf8").toString("base64"))) return true;
+        for (const u of basicUsers) {
+          if (text.includes(Buffer.from(`${u}:${s}`, "utf8").toString("base64"))) return true;
+        }
+        return false;
+      }) || /\bAuthorization"?\s*:\s*"?(?:Basic|Bearer)\s+(?!\[redacted\])[A-Za-z0-9+/_=-]{8,}/i.test(text);
     if (hasSecretLeak) {
       outcome = "SECRET_LEAK_BLOCKED";
       status = 500;
@@ -221,7 +228,11 @@ export function createProxyApp(cfg: ProxyConfig) {
   app.get("/v1/_sandbox/:taskId/:sha", (c) => {
     if (!tokenEquals(bearer(c), cfg.adminToken)) return err(c, 401, "UNAUTHENTICATED", "admin token required");
     const ev = cfg.db.sandboxEvidence(c.req.param("taskId"), c.req.param("sha"));
-    return ev ? c.json({ ok: true, ...ev, giteeAutoApprovePr: Boolean(cfg.giteeAutoApprovePr) }) : err(c, 404, "NOT_FOUND", "no finished sandbox job for this task and sha");
+    const giteeAutoApprovePr = Boolean(cfg.giteeAutoApprovePr);
+    if (!ev) {
+      return c.json({ ok: false, error: { code: "NOT_FOUND", message: "no finished sandbox job for this task and sha" }, giteeAutoApprovePr }, 404);
+    }
+    return c.json({ ok: true, ...ev, giteeAutoApprovePr });
   });
 
   return app;

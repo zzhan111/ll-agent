@@ -86,7 +86,7 @@ export function techTools(cfg: ProxyClientCfg): ToolDef[] {
         properties: {
           task_prompt: str("编码任务与上下文"),
           owned_paths: { type: "array", items: { type: "string" }, description: "允许修改的文件路径/通配符白名单" },
-          base_ref: str("可选：基准分支或 commit"),
+          base_ref: str("可选：基准分支名（Gitee live 模式下仅接受裸分支名，省略则沿用本地检出分支的远端最新提交）"),
           checks: { type: "array", items: { type: "string" }, description: "可选：要跑的本地检查，如 typecheck、test" },
         },
         required: ["task_prompt", "owned_paths"],
