@@ -64,6 +64,9 @@ services:
       GITEE_OWNER: "${GITEE_OWNER:-}"
       GITEE_REPO: "${GITEE_REPO:-}"
       GITEE_API_BASE: "${GITEE_API_BASE:-https://gitee.com/api/v5}"
+      GITEE_GIT_URL: "${GITEE_GIT_URL:-}"
+      GITEE_GIT_USERNAME: "${GITEE_GIT_USERNAME:-}"
+      GITEE_AUTO_APPROVE_PR: "${GITEE_AUTO_APPROVE_PR:-disabled}"
       GIT_TOKEN: "${GIT_TOKEN:-}"
       TECH_SANDBOX_MODE: fixture   # docker mode: add -f docker-compose.sandbox.yml
     volumes: ["${LL_DATA_DIR:-./data}/proxy-tech:/data"]

@@ -4,7 +4,7 @@ import { createLiveDingTalkSender } from "./dingtalk-outbound.js";
 import { createFileFinanceLedger } from "./finance-ledger.js";
 import { createLiveGiteeAdapter } from "./gitee.js";
 import { createProxyApp } from "./proxy.js";
-import { createDockerSandboxDriver, SandboxRunner } from "./sandbox.js";
+import { createDockerSandboxDriver, deriveGiteeGitUrl, SandboxRunner } from "./sandbox.js";
 import { Vault } from "./vault.js";
 import { resolveProxyEnv } from "./config.js";
 import { ProxyDb } from "./world.js";
@@ -24,6 +24,11 @@ const internalToken = process.env.INTERNAL_TOKEN ?? "dev-internal-token";
 const db = new ProxyDb(process.env.PROXY_DB ?? `./data/proxy-${domain}.sqlite`);
 const vault = Vault.fromEnv(domain, env, { mockFallback: conf.mockFallback });
 
+const giteeGitUrl = conf.giteeLive
+  ? env.GITEE_GIT_URL?.trim() || deriveGiteeGitUrl(env.GITEE_OWNER!, env.GITEE_REPO!, env.GITEE_API_BASE)
+  : undefined;
+const giteeGitUsername = env.GITEE_GIT_USERNAME?.trim() || undefined;
+
 const csv = (v?: string) => (v ? v.split(",").map((x) => x.trim()).filter(Boolean) : []);
 const sandbox =
   domain === "tech"
@@ -42,6 +47,13 @@ const sandbox =
               memory: env.SANDBOX_MEMORY || undefined,
               cpus: env.SANDBOX_CPUS || undefined,
               timeoutMs: env.SANDBOX_TIMEOUT_MS ? Number(env.SANDBOX_TIMEOUT_MS) : undefined,
+              remoteSync: conf.giteeLive
+                ? {
+                    remoteUrl: giteeGitUrl!,
+                    getToken: () => vault.get("GIT_TOKEN"),
+                    username: giteeGitUsername,
+                  }
+                : undefined,
             })
           : undefined,
       })
@@ -51,7 +63,15 @@ const sandbox =
 await sandbox?.initialize();
 
 const gitee = conf.giteeLive
-  ? createLiveGiteeAdapter({ owner: env.GITEE_OWNER!, repo: env.GITEE_REPO!, apiBase: env.GITEE_API_BASE })
+  ? createLiveGiteeAdapter({
+      owner: env.GITEE_OWNER!,
+      repo: env.GITEE_REPO!,
+      apiBase: env.GITEE_API_BASE,
+      repoRoot: env.SANDBOX_REPO_ROOT?.trim() || undefined,
+      remoteUrl: giteeGitUrl,
+      gitUsername: giteeGitUsername,
+      autoApprovePr: conf.giteeAutoApprovePr,
+    })
   : undefined;
 
 const financeLedger = conf.ledgerLive ? createFileFinanceLedger(env.FINANCE_LEDGER_DIR!) : undefined;

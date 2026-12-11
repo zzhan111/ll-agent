@@ -32,10 +32,28 @@ node scripts/init-intranet-env.mjs
 
 ## 3. 技术域：Gitee + 无密钥隔离沙箱 + 内网模型网关
 1. 在 `.env` 填入：
-   - `GITEE_MODE=live`、`GITEE_OWNER`、`GITEE_REPO`、`GIT_TOKEN`（仅注入 `proxy-tech`）
+   - `GITEE_MODE=live`、`GITEE_OWNER`、`GITEE_REPO`、`GIT_TOKEN`（仅注入 `proxy-tech`）；可选 `GITEE_GIT_URL`（自建/私有 Gitee 克隆地址，默认按 `GITEE_API_BASE` 推导 `https://<host>/<owner>/<repo>.git`）与 `GITEE_GIT_USERNAME`（HTTP Basic 用户名，默认 `oauth2`，与 `GIT_TOKEN` 配对，不要填 `x-access-token`）
    - `LLM_MODE=openai`、`LLM_UPSTREAM=http://<内网模型网关>/v1`、`LLM_API_KEY`、`LLM_MODEL=qwen-max`。host 容器只在内部网络上，只能经 `llm-relay-tech` / `llm-relay-finance` 访问推理接口（`/chat/completions`、`/completions`、`/embeddings`、`/models`），API key 由 relay 注入，host 进程拿不到
-2. 合并 PR 前 `proxy-tech` 强制向 Gitee 拉取最新 head SHA，若与审批通过时的 `candidateSha` 不一致则以 `409 HEAD_SHA_MISMATCH` 硬拦截。
-3. **Gitee 仓库必须开启分支保护**（必做）：校验 head SHA 与调用 merge 是两次 API 请求，中间仍有很短的时间窗（TOCTOU）。请在 Gitee 仓库「管理 → 保护分支」中对目标分支（如 `master`）开启保护：禁止强推、只允许通过 PR 合并、PR 至少需要 1 人评审；并对 PR 源分支（`ll/*` 等）限制只有 `GIT_TOKEN` 所属的机器人账号可推送，避免他人在审批与合并之间往 PR 分支追加提交。
+2. 候选提交同步、PR 创建与合并门禁：
+   - 每次在 `GITEE_MODE=live` + Docker 沙箱模式运行前，`proxy-tech` 先向 Gitee 执行 `git fetch --prune` 更新 `refs/remotes/origin/*`（不改动宿主机工作区），确保 `base_ref`（及默认当前分支）基于远端最新提交切出。
+   - `git_create_pr` 调用 Gitee `POST /pulls` 前，自动将 `candidateSha` 以非强推方式 `git push` 到目标源分支 `refs/heads/<branch>`；令牌通过 `GIT_CONFIG_*` 环境变量的 `http.<origin>/.extraHeader` 注入，关闭交互与凭据管理器弹窗（Windows 不会弹 GCM），不出现在 URL、命令行参数或错误日志中。
+   - 若同源/目标分支已存在打开的 PR，Gitee 返回 HTTP 400，proxy 会自动查询并回填该打开的 PR（避免幂等状态丢失时重试报 502）。
+   - `git_create_pr` 如实返回远端 PR 的 `headSha` 与 `headShaMatches`；当两者不一致时**故意仍成功返回 PR 编号与链接（`headShaMatches: false`）**，避免吞掉已建好的 PR 信息。真正的硬拦截在 `git_merge_pr`：合并前强制向 Gitee 拉取最新 head SHA，若与审批通过时的 `candidateSha` 不一致则以 `409 HEAD_SHA_MISMATCH` 拒绝合并。
+   - **Gitee 默认审查/测试门禁（HTTP 405）处理**：Gitee 仓库默认要求 1 名审查者 + 1 名测试者，直接调合并会返回 `405: 此 Pull Request 未通过设置的审查`。有两种配合方式：
+     - **方式一（推荐，默认配置）**：人类审批已在钉钉/控制台完成时，在 Gitee 仓库「管理 → Pull Requests 设置」中将「审查人数」与「测试人数」设为 `0`。
+     - **方式二（保留 Gitee 审查/测试计数时）**：显式开启 `GITEE_AUTO_APPROVE_PR=enabled`（默认 `disabled`，避免静默绕过团队原有的 Gitee 评审要求）。开启后，仅在人类审批通过 `git_merge_pr` 且校验 `state=open` 与 `head.sha === candidateSha` 后，proxy 按 PR 当前要求依次调用 `POST /pulls/:n/review` 与 `POST /pulls/:n/test`（`{"force":false}`），再执行 `PUT /pulls/:n/merge`；此时 `GIT_TOKEN` 账号需具备该仓库的审查/测试权限。
+3. **Gitee 仓库必须开启分支保护**（必做）：校验 head SHA 与调用 merge 是两次 API 请求，中间仍有很短的时间窗（TOCTOU）。
+   - **不要只设普通保护开关（`protected: true` / `PUT /branches/master/protection`）**：普通保护**不会拦截仓库所有者直接 push `master`**。
+   - 请通过 Gitee API 设置标准保护规则（`mode: "standard"` 必填）：
+     ```bash
+     curl -X PUT "https://gitee.com/api/v5/repos/<owner>/<repo>/branches/master/setting" \
+       -H "Authorization: Bearer <admin-token>" \
+       -H "Content-Type: application/json" \
+       -d '{"wildcard":"master","pusher":"none","merger":"admin","mode":"standard"}'
+     ```
+     - `pusher: "none"`：禁止任何人（含仓库所有者与机器人）直接推送 `master`，只能走 PR；
+     - `merger: "admin"`：只允许仓库管理员合并 PR；**`GIT_TOKEN` 所属机器人账号必须是该仓库的管理员（admin）**才能执行 `git_merge_pr`。
+   - 同时建议对 PR 源分支（如 `ll/*`）限制只有 `GIT_TOKEN` 所属的机器人账号可推送，避免他人在审批与合并之间往 PR 分支追加提交。
 4. 沙箱（docker 模式）：叠加 overlay 启动
    ```bash
    docker compose -f docker-compose.yml -f docker-compose.sandbox.yml up -d --build

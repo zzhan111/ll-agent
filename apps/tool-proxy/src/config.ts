@@ -5,6 +5,7 @@ type Env = Record<string, string | undefined>;
 export interface ProxyEnvConfig {
   domain: Domain;
   giteeLive: boolean;
+  giteeAutoApprovePr: boolean;
   sandboxDocker: boolean;
   ledgerLive: boolean;
   dingtalkLive: boolean;
@@ -29,6 +30,9 @@ export function resolveProxyEnv(env: Env): ProxyEnvConfig {
   const domain = (env.PROXY_DOMAIN ?? "tech") as Domain;
   if (domain !== "tech" && domain !== "finance") throw new Error("PROXY_DOMAIN must be tech|finance");
   const giteeLive = domain === "tech" && mode(env, "GITEE_MODE", ["fixture", "live"]) === "live";
+  const giteeAutoApprovePr =
+    domain === "tech" &&
+    mode({ GITEE_AUTO_APPROVE_PR: env.GITEE_AUTO_APPROVE_PR?.trim() || "disabled" }, "GITEE_AUTO_APPROVE_PR", ["disabled", "enabled"]) === "enabled";
   const sandboxDocker = domain === "tech" && mode(env, "TECH_SANDBOX_MODE", ["fixture", "docker"]) === "docker";
   const ledgerLive = domain === "finance" && mode(env, "FINANCE_DATA_MODE", ["fixture", "live"]) === "live";
   const dingtalkLive = domain === "finance" && mode(env, "FINANCE_DINGTALK_MODE", ["fixture", "live"]) === "live";
@@ -49,11 +53,16 @@ export function resolveProxyEnv(env: Env): ProxyEnvConfig {
     if (domain === "finance" && isPlaceholderSecret(env.INTERNAL_TOKEN)) missing.push("INTERNAL_TOKEN (dev/placeholder value)");
   }
   if (missing.length) throw new Error(`refusing to start tool-proxy:${domain}: live mode is missing ${missing.join(", ")}`);
+  if (giteeLive && env.GITEE_GIT_URL?.trim()) {
+    const u = new URL(env.GITEE_GIT_URL.trim());
+    if (u.protocol !== "http:" && u.protocol !== "https:") throw new Error(`GITEE_GIT_URL must use http(s): ${u.protocol}`);
+    if (u.username || u.password) throw new Error("GITEE_GIT_URL must not embed credentials");
+  }
 
   const mockFallback =
     domain === "tech"
       ? ["SENTRY_TOKEN", ...(giteeLive ? [] : ["GIT_TOKEN"])]
       : // there is no live ERP integration (write-offs are recorded locally), so its key may stay a mock
         ["ERP_API_KEY", ...(dingtalkLive ? [] : ["DINGTALK_APP_KEY", "DINGTALK_APP_SECRET"])];
-  return { domain, giteeLive, sandboxDocker, ledgerLive, dingtalkLive, mockFallback };
+  return { domain, giteeLive, giteeAutoApprovePr, sandboxDocker, ledgerLive, dingtalkLive, mockFallback };
 }

@@ -15,7 +15,9 @@ import {
   createLiveGiteeAdapter,
   createProxyApp,
   defaultExec,
+  deriveGiteeGitUrl,
   forceRemove,
+  gitRemoteAuthEnv,
   normalizeTarModes,
   ProxyDb,
   resolveProxyEnv,
@@ -792,8 +794,16 @@ describe("startup config fails closed (B7)", () => {
     [{ PROXY_DOMAIN: "finance", FINANCE_DINGTALK_MODE: "live", DINGTALK_APP_KEY: "k", ...live }, /DINGTALK_APP_SECRET/],
     [{ PROXY_DOMAIN: "finance", FINANCE_DINGTALK_MODE: "live", DINGTALK_APP_KEY: "k", DINGTALK_APP_SECRET: "s", APPROVAL_SECRET: "dev-approval-secret", ADMIN_TOKEN: "x" }, /APPROVAL_SECRET/],
     [{ PROXY_DOMAIN: "tech", GITEE_MODE: "Live" }, /GITEE_MODE must be/],
+    [{ PROXY_DOMAIN: "tech", GITEE_AUTO_APPROVE_PR: "yes" }, /GITEE_AUTO_APPROVE_PR must be/],
+    [{ PROXY_DOMAIN: "tech", GITEE_MODE: "live", GITEE_OWNER: "o", GITEE_REPO: "r", GIT_TOKEN: "t", GITEE_GIT_URL: "https://u:p@gitee.com/o/r.git", ...live }, /must not embed credentials/],
   ])("%j refuses to start", (env, msg) => {
     expect(() => resolveProxyEnv(env)).toThrow(msg);
+  });
+
+  it("GITEE_AUTO_APPROVE_PR defaults to disabled and only enables when explicitly set", () => {
+    expect(resolveProxyEnv({ PROXY_DOMAIN: "tech" }).giteeAutoApprovePr).toBe(false);
+    expect(resolveProxyEnv({ PROXY_DOMAIN: "tech", GITEE_AUTO_APPROVE_PR: "disabled" }).giteeAutoApprovePr).toBe(false);
+    expect(resolveProxyEnv({ PROXY_DOMAIN: "tech", GITEE_AUTO_APPROVE_PR: "enabled" }).giteeAutoApprovePr).toBe(true);
   });
 
   it("a live integration gets no mock secret; fixture ones still do", () => {
@@ -838,5 +848,412 @@ describe("CSV/TSV ledger edge cases (M5)", () => {
     const dir = tmp("ledger-");
     symlinkSync("/etc/hostname", join(dir, "vendors.csv"));
     expect(() => createFileFinanceLedger(dir).lookupVendor("x")).toThrow(expect.objectContaining({ code: "LEDGER_UNSAFE_FILE" }));
+  });
+});
+
+describe("Gitee live e2e fixes: push candidate, pre-sandbox fetch, duplicate PR recovery, 405 & auto-approve", () => {
+  const git = (cwd: string, args: string[]) =>
+    execFileSync("git", ["-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@t", "-C", cwd, ...args], {
+      encoding: "utf8",
+    }).trim();
+
+  function bareAndClone() {
+    const bare = tmp("bare-");
+    execFileSync("git", ["init", "--bare", "-b", "main", bare]);
+    const local = gitRepo();
+    git(local, ["remote", "add", "origin", bare]);
+    git(local, ["push", "-u", "origin", "main"]);
+    return { bare, local };
+  }
+
+  it("gitRemoteAuthEnv configures non-interactive Basic auth via GIT_CONFIG_* without leaking token in args", () => {
+    expect(deriveGiteeGitUrl("acme", "shop", "https://gitee.com/api/v5")).toBe("https://gitee.com/acme/shop.git");
+    expect(deriveGiteeGitUrl("acme", "shop", "https://gitee.internal:8443/api/v5/")).toBe("https://gitee.internal:8443/acme/shop.git");
+    const secret = "gitee_pat_super_secret_12345";
+    const { env, secrets } = gitRemoteAuthEnv("https://gitee.com/acme/shop.git", secret);
+    const expectedB64 = Buffer.from(`oauth2:${secret}`, "utf8").toString("base64");
+    expect(env.GIT_TERMINAL_PROMPT).toBe("0");
+    expect(env.GCM_INTERACTIVE).toBe("never");
+    expect(env.GIT_ASKPASS).toBe("echo");
+    expect(env.GIT_CONFIG_COUNT).toBe("2");
+    expect(env.GIT_CONFIG_KEY_0).toBe("credential.helper");
+    expect(env.GIT_CONFIG_VALUE_0).toBe("");
+    expect(env.GIT_CONFIG_KEY_1).toBe("http.https://gitee.com/.extraHeader");
+    expect(env.GIT_CONFIG_VALUE_1).toBe(`Authorization: Basic ${expectedB64}`);
+    expect(secrets).toEqual([secret, expectedB64]);
+
+    const custom = gitRemoteAuthEnv("https://gitee.com/acme/shop.git", secret, "bot-user");
+    expect(custom.env.GIT_CONFIG_VALUE_1).toBe(`Authorization: Basic ${Buffer.from(`bot-user:${secret}`, "utf8").toString("base64")}`);
+  });
+
+  it("createPullRequest pushes candidateSha to remote before calling POST /pulls, rejects non-fast-forward & scrubs tokens", async () => {
+    const { bare, local } = bareAndClone();
+    const { exec: dkExec } = fakeDocker((ws) => writeFileSync(join(ws, "src/a.ts"), "export const a = 42;\n"));
+    const sb = await new SandboxRunner({
+      db: new ProxyDb(":memory:"),
+      log: () => {},
+      driver: createDockerSandboxDriver({ image: "sb:1", repoRoot: local, scratchDir: tmp("sb-scratch-"), exec: dkExec }),
+    }).runBlueprint({ ...input, baseRef: "main" });
+
+    // Confirm candidateSha is only in local refs/ll-sandbox/* and not yet in bare remote
+    expect(git(bare, ["branch", "--list", "ll/fix-42"])).toBe("");
+
+    let pushedBeforePost = false;
+    const db = new ProxyDb(":memory:");
+    const gitee = createLiveGiteeAdapter({
+      owner: "acme",
+      repo: "shop",
+      repoRoot: local,
+      remoteUrl: bare,
+      fetch: (async (url: any, init: any) => {
+        if ((init?.method ?? "GET") === "POST" && String(url).endsWith("/pulls")) {
+          const remoteSha = git(bare, ["rev-parse", "refs/heads/ll/fix-42"]);
+          pushedBeforePost = remoteSha === sb.candidateSha;
+          return new Response(
+            JSON.stringify({ number: 7, html_url: "https://gitee.com/acme/shop/pulls/7", head: { ref: "ll/fix-42", sha: remoteSha } }),
+            { status: 201 },
+          );
+        }
+        return new Response("not found", { status: 404 });
+      }) as typeof fetch,
+    });
+
+    const pr = await gitee.createPullRequest({
+      title: "fix 42",
+      branch: "ll/fix-42",
+      base: "main",
+      candidateSha: sb.candidateSha,
+      idemKey: "k-push-1",
+      now: 1,
+      token: "secret-tok-xyz",
+      world: db,
+    });
+    expect(pushedBeforePost).toBe(true);
+    expect(pr).toMatchObject({ number: 7, candidateSha: sb.candidateSha, headSha: sb.candidateSha, headShaMatches: true });
+
+    // Non-force push refuses a divergent commit on the same branch with 409 (and does not call Gitee)
+    const { exec: dkExec2 } = fakeDocker((ws) => writeFileSync(join(ws, "src/a.ts"), "export const a = 99;\n"));
+    const sb2 = await new SandboxRunner({
+      db: new ProxyDb(":memory:"),
+      log: () => {},
+      driver: createDockerSandboxDriver({ image: "sb:1", repoRoot: local, scratchDir: tmp("sb-scratch-"), exec: dkExec2 }),
+    }).runBlueprint({ ...input, idemKey: "sre-1:sb2", baseRef: "main" });
+    let postCalled = false;
+    const giteeNoForce = createLiveGiteeAdapter({
+      owner: "acme",
+      repo: "shop",
+      repoRoot: local,
+      remoteUrl: bare,
+      fetch: (async () => {
+        postCalled = true;
+        return new Response("{}", { status: 201 });
+      }) as typeof fetch,
+    });
+    await expect(
+      giteeNoForce.createPullRequest({
+        title: "divergent",
+        branch: "ll/fix-42",
+        base: "main",
+        candidateSha: sb2.candidateSha,
+        idemKey: "k-push-2",
+        now: 2,
+        token: "secret-tok-xyz",
+        world: db,
+      }),
+    ).rejects.toMatchObject({ code: "GIT_PUSH_REJECTED", status: 409 });
+    expect(postCalled).toBe(false);
+
+    // Missing candidate commit -> 400; branch === base -> 400
+    await expect(
+      giteeNoForce.createPullRequest({
+        title: "missing",
+        branch: "ll/missing",
+        base: "main",
+        candidateSha: "deadbeef1234567890",
+        idemKey: "k-push-3",
+        now: 3,
+        token: "secret-tok-xyz",
+        world: db,
+      }),
+    ).rejects.toMatchObject({ code: "CANDIDATE_NOT_FOUND", status: 400 });
+    await expect(
+      giteeNoForce.createPullRequest({
+        title: "same branch",
+        branch: "main",
+        base: "main",
+        candidateSha: sb.candidateSha,
+        idemKey: "k-push-4",
+        now: 4,
+        token: "secret-tok-xyz",
+        world: db,
+      }),
+    ).rejects.toMatchObject({ code: "BAD_ARGS", status: 400 });
+
+    // Token and base64 credential are never in CLI args or error messages on push failure
+    const secret = "pat_never_leak_987654";
+    const b64 = Buffer.from(`oauth2:${secret}`, "utf8").toString("base64");
+    const seenArgs: string[][] = [];
+    const giteeLeakCheck = createLiveGiteeAdapter({
+      owner: "acme",
+      repo: "shop",
+      repoRoot: local,
+      remoteUrl: "https://gitee.com/acme/shop.git",
+      exec: async (cmd, args, opts) => {
+        seenArgs.push([cmd, ...args]);
+        if (args.includes("rev-parse")) return { code: 0, stdout: `${sb.candidateSha}\n`, stderr: "", raw: Buffer.alloc(0), timedOut: false };
+        expect(opts?.env?.GIT_CONFIG_VALUE_1).toBe(`Authorization: Basic ${b64}`);
+        return { code: 128, stdout: "", stderr: `fatal: auth failed for ${secret} header ${b64}`, raw: Buffer.alloc(0), timedOut: false };
+      },
+      fetch: (async () => new Response("{}", { status: 201 })) as typeof fetch,
+    });
+    const err = await giteeLeakCheck
+      .createPullRequest({
+        title: "leak check",
+        branch: "ll/leak",
+        base: "main",
+        candidateSha: sb.candidateSha,
+        idemKey: "k-push-5",
+        now: 5,
+        token: secret,
+        world: db,
+      })
+      .catch((e) => e);
+    expect(err).toMatchObject({ code: "GIT_PUSH_FAILED", status: 502 });
+    expect(err.message).not.toContain(secret);
+    expect(err.message).not.toContain(b64);
+    expect(seenArgs.flat().join(" ")).not.toContain(secret);
+    expect(seenArgs.flat().join(" ")).not.toContain(b64);
+  });
+
+  it("DockerSandboxDriver fetches latest remote commits before branching without touching the local working tree", async () => {
+    const { bare, local } = bareAndClone();
+    // Push a newer commit from a second clone so `local` is behind `origin/main`
+    const other = tmp("other-clone-");
+    execFileSync("git", ["clone", bare, other]);
+    writeFileSync(join(other, "src/a.ts"), "export const a = 100;\n");
+    git(other, ["add", "-A"]);
+    git(other, ["commit", "-qm", "upstream update"]);
+    git(other, ["push", "origin", "main"]);
+    const upstreamSha = git(other, ["rev-parse", "HEAD"]);
+    const localHeadBefore = git(local, ["rev-parse", "HEAD"]);
+    expect(upstreamSha).not.toBe(localHeadBefore);
+
+    // Run with explicit baseRef="main" AND with default baseRef=undefined: both must branch from upstreamSha
+    for (const [idx, baseRef] of [["1", "main"], ["2", undefined]] as const) {
+      const { exec: dkExec } = fakeDocker((ws) => {
+        // Container must receive the fetched upstream content, not the stale local checkout
+        expect(readFileSync(join(ws, "src/a.ts"), "utf8")).toBe("export const a = 100;\n");
+        writeFileSync(join(ws, "src/a.ts"), `export const a = 10${idx};\n`);
+      });
+      const r = await new SandboxRunner({
+        db: new ProxyDb(":memory:"),
+        log: () => {},
+        driver: createDockerSandboxDriver({
+          image: "sb:1",
+          repoRoot: local,
+          scratchDir: tmp("sb-scratch-"),
+          exec: dkExec,
+          remoteSync: { remoteUrl: bare, getToken: () => "tok-sync" },
+        }),
+      }).runBlueprint({ ...input, idemKey: `sre-sync-${idx}`, baseRef });
+      expect(r.baseSha).toBe(upstreamSha);
+      expect(git(local, ["rev-parse", `${r.candidateSha}^`])).toBe(upstreamSha);
+      // Local checkout working tree & HEAD stayed completely untouched
+      expect(git(local, ["rev-parse", "HEAD"])).toBe(localHeadBefore);
+      expect(readFileSync(join(local, "src/a.ts"), "utf8")).toBe("export const a = 1;\n");
+      expect(git(local, ["status", "--porcelain"])).toBe("");
+    }
+
+    // Fetch failure returns 502 and scrubs secrets from stderr
+    const secret = "sync_secret_token_555";
+    const b64 = Buffer.from(`oauth2:${secret}`, "utf8").toString("base64");
+    const failErr = await new SandboxRunner({
+      db: new ProxyDb(":memory:"),
+      log: () => {},
+      driver: createDockerSandboxDriver({
+        image: "sb:1",
+        repoRoot: local,
+        scratchDir: tmp("sb-scratch-"),
+        remoteSync: { remoteUrl: "https://gitee.com/acme/shop.git", getToken: () => secret },
+        exec: async (cmd, args) => {
+          if (cmd === "git" && args.includes("fetch")) {
+            return { code: 128, stdout: "", stderr: `fatal: could not read ${secret} ${b64}`, raw: Buffer.alloc(0), timedOut: false };
+          }
+          return defaultExec(cmd, args);
+        },
+      }),
+    })
+      .runBlueprint({ ...input, idemKey: "sre-sync-fail" })
+      .catch((e) => e);
+    expect(failErr).toMatchObject({ code: "SANDBOX_HOST_ERROR", status: 502, retryable: true });
+    expect(failErr.message).not.toContain(secret);
+    expect(failErr.message).not.toContain(b64);
+  });
+
+  it("duplicate PR 400 returns the existing open PR; genuine 400 returns 400 and abandons external intent", async () => {
+    const db = new ProxyDb(":memory:");
+    let existingPrs: any[] = [
+      { number: 19, state: "open", html_url: "https://gitee.com/acme/shop/pulls/19", head: { ref: "ll/fix-1", sha: "sha-existing" }, base: { ref: "master" } },
+    ];
+    const gitee = createLiveGiteeAdapter({
+      owner: "acme",
+      repo: "shop",
+      apiBase: "https://gitee.internal/api/v5",
+      fetch: (async (url: any, init: any) => {
+        const method = (init?.method ?? "GET").toUpperCase();
+        if (method === "POST" && String(url).endsWith("/pulls")) {
+          return new Response(JSON.stringify({ message: "已存在相同源分支、目标分支的 Pull Request #19" }), { status: 400 });
+        }
+        if (method === "GET" && String(url).includes("/pulls?")) {
+          return new Response(JSON.stringify(existingPrs), { status: 200 });
+        }
+        return new Response("not found", { status: 404 });
+      }) as typeof fetch,
+    });
+    const app = createProxyApp({ domain: "tech", db, approvalSecret: SECRET, callers: { tok: { name: "host-tech" } }, gitee });
+    const createArgs = { title: "fix", branch: "ll/fix-1", base: "master", diff: "d", candidateSha: "sha-existing" };
+    const proof = approvalProof(SECRET, {
+      domain: "tech", taskId: "sre-dup", outboxId: "ob-dup", tool: "git_create_pr", args: createArgs, artifactHash: "sha-existing",
+    });
+
+    // Even with a fresh Idempotency-Key (simulating lost proxy idempotency state), existing open PR is recovered cleanly
+    const rRecovered = await app.request("/v1/tools/git_create_pr", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json", authorization: "Bearer tok", "x-task-id": "sre-dup",
+        "idempotency-key": "sre-dup:fresh-key", "x-outbox-id": "ob-dup", "x-approval-proof": proof,
+      },
+      body: JSON.stringify({ args: createArgs }),
+    });
+    expect(rRecovered.status).toBe(200);
+    expect((await rRecovered.json()).result).toMatchObject({
+      number: 19, url: "https://gitee.com/acme/shop/pulls/19", headSha: "sha-existing", candidateSha: "sha-existing", headShaMatches: true,
+    });
+
+    // Genuine 400 (no existing open PR) returns 400 with Gitee reason and does not lock external_intents into unknown
+    existingPrs = [];
+    const rBad = await app.request("/v1/tools/git_create_pr", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json", authorization: "Bearer tok", "x-task-id": "sre-dup",
+        "idempotency-key": "sre-dup:bad-400", "x-outbox-id": "ob-dup", "x-approval-proof": proof,
+      },
+      body: JSON.stringify({ args: createArgs }),
+    });
+    expect(rBad.status).toBe(400);
+    expect((await rBad.json()).error.message).toContain("已存在相同源分支、目标分支的 Pull Request");
+    expect(db.beginExternal("sre-dup:bad-400", 0).kind).toBe("fresh");
+  });
+
+  it("merge 405 preserves Gitee reason & abandons intent; opt-in autoApprovePr calls /review & /test before merge", async () => {
+    const db = new ProxyDb(":memory:");
+    const calls: { method: string; url: string; body?: string }[] = [];
+    let prPayload: any = { number: 21, state: "open", head: { sha: "sha-ok" }, assignees_number: 1, testers_number: 1 };
+    let reviewed = false;
+    let tested = false;
+
+    const fakeGiteeFetch = (async (url: any, init: any) => {
+      const method = (init?.method ?? "GET").toUpperCase();
+      calls.push({ method, url: String(url), body: typeof init?.body === "string" ? init.body : undefined });
+      if (method === "GET" && String(url).endsWith("/pulls/21")) {
+        return new Response(JSON.stringify(prPayload), { status: 200 });
+      }
+      if (method === "POST" && String(url).endsWith("/pulls/21/review")) {
+        reviewed = true;
+        return new Response(null, { status: 204 });
+      }
+      if (method === "POST" && String(url).endsWith("/pulls/21/test")) {
+        tested = true;
+        return new Response(null, { status: 204 });
+      }
+      if (method === "PUT" && String(url).endsWith("/pulls/21/merge")) {
+        if (!reviewed || !tested) {
+          return new Response(JSON.stringify({ message: "此 Pull Request 未通过设置的审查" }), { status: 405 });
+        }
+        return new Response(JSON.stringify({ merged: true }), { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const mergeArgs = { pr_number: 21, candidateSha: "sha-ok" };
+    const proof = approvalProof(SECRET, {
+      domain: "tech", taskId: "sre-m", outboxId: "ob-m", tool: "git_merge_pr", args: mergeArgs, artifactHash: "sha-ok",
+    });
+
+    // 1. Default (autoApprovePr=false): 405 preserves Gitee reason, does not call /review or /test, and abandons intent
+    const appDefault = createProxyApp({
+      domain: "tech",
+      db,
+      approvalSecret: SECRET,
+      callers: { tok: { name: "host-tech" } },
+      gitee: createLiveGiteeAdapter({ owner: "acme", repo: "shop", apiBase: "https://gitee.internal/api/v5", fetch: fakeGiteeFetch }),
+    });
+    const r405 = await appDefault.request("/v1/tools/git_merge_pr", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json", authorization: "Bearer tok", "x-task-id": "sre-m",
+        "idempotency-key": "sre-m:405", "x-outbox-id": "ob-m", "x-approval-proof": proof,
+      },
+      body: JSON.stringify({ args: mergeArgs }),
+    });
+    expect(r405.status).toBe(405);
+    expect((await r405.json()).error.message).toContain("此 Pull Request 未通过设置的审查");
+    expect(calls.map((c) => `${c.method} ${c.url.split("/pulls/21")[1]}`)).toEqual(["GET ", "PUT /merge"]);
+    expect(db.beginExternal("sre-m:405", 0).kind).toBe("fresh");
+
+    // 2. With autoApprovePr=true: head mismatch still fails BEFORE calling /review or /test
+    calls.length = 0;
+    prPayload = { number: 21, state: "open", head: { sha: "sha-tampered" }, assignees_number: 1, testers_number: 1 };
+    const appAuto = createProxyApp({
+      domain: "tech",
+      db,
+      approvalSecret: SECRET,
+      callers: { tok: { name: "host-tech" } },
+      gitee: createLiveGiteeAdapter({ owner: "acme", repo: "shop", apiBase: "https://gitee.internal/api/v5", fetch: fakeGiteeFetch, autoApprovePr: true }),
+    });
+    const rMismatch = await appAuto.request("/v1/tools/git_merge_pr", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json", authorization: "Bearer tok", "x-task-id": "sre-m",
+        "idempotency-key": "sre-m:mismatch", "x-outbox-id": "ob-m", "x-approval-proof": proof,
+      },
+      body: JSON.stringify({ args: mergeArgs }),
+    });
+    expect(rMismatch.status).toBe(409);
+    expect(calls.map((c) => `${c.method} ${c.url.split("/pulls/21")[1]}`)).toEqual(["GET "]);
+
+    // 3. Matching head + autoApprovePr=true: calls /review and /test with {"force":false}, then /merge
+    calls.length = 0;
+    prPayload = { number: 21, state: "open", head: { sha: "sha-ok" }, assignees_number: 1, testers_number: 1 };
+    const rAutoOk = await appAuto.request("/v1/tools/git_merge_pr", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json", authorization: "Bearer tok", "x-task-id": "sre-m",
+        "idempotency-key": "sre-m:auto-ok", "x-outbox-id": "ob-m", "x-approval-proof": proof,
+      },
+      body: JSON.stringify({ args: mergeArgs }),
+    });
+    expect(rAutoOk.status).toBe(200);
+    expect((await rAutoOk.json()).result).toEqual({ merged: true, prNumber: 21, candidateSha: "sha-ok" });
+    expect(calls.map((c) => `${c.method} ${c.url.split("/pulls/21")[1]} ${c.body ?? ""}`.trim())).toEqual([
+      "GET",
+      'POST /review {"force":false}',
+      'POST /test {"force":false}',
+      'PUT /merge {"merge_method":"merge"}',
+    ]);
+
+    // 4. When assignees_number === 0 and testers_number === 0, skips /review and /test even with autoApprovePr=true
+    calls.length = 0;
+    prPayload = { number: 21, state: "open", head: { sha: "sha-ok" }, assignees_number: 0, testers_number: 0 };
+    const rSkip = await appAuto.request("/v1/tools/git_merge_pr", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json", authorization: "Bearer tok", "x-task-id": "sre-m",
+        "idempotency-key": "sre-m:auto-skip", "x-outbox-id": "ob-m", "x-approval-proof": proof,
+      },
+      body: JSON.stringify({ args: mergeArgs }),
+    });
+    expect(rSkip.status).toBe(200);
+    expect(calls.map((c) => `${c.method} ${c.url.split("/pulls/21")[1]}`)).toEqual(["GET ", "PUT /merge"]);
   });
 });

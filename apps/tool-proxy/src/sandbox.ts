@@ -328,6 +328,83 @@ export function assertSafeBaseRef(ref: string): string {
   return ref;
 }
 
+/** Validates a short branch name (e.g. "fix/123", not "refs/heads/..." or option-looking). */
+export function assertSafeBranchName(branch: string): string {
+  if (
+    !branch ||
+    branch.length > 200 ||
+    branch.startsWith("-") ||
+    branch.startsWith("/") ||
+    branch.endsWith("/") ||
+    branch.startsWith(".") ||
+    branch.endsWith(".") ||
+    branch.endsWith(".lock") ||
+    branch.startsWith("refs/") ||
+    branch.includes("//") ||
+    /[\x00-\x20\x7f\\~^:?*[]|\.\.|@\{/.test(branch)
+  ) {
+    throw new ToolError("BAD_ARGS", `unsafe branch name: ${JSON.stringify(branch)}`, 400);
+  }
+  return branch;
+}
+
+/** Derives a credential-free HTTPS Git URL from a Gitee API base URL and owner/repo. */
+export function deriveGiteeGitUrl(owner: string, repo: string, apiBase = "https://gitee.com/api/v5"): string {
+  const u = new URL(apiBase);
+  if (u.protocol !== "http:" && u.protocol !== "https:") {
+    throw new Error(`GITEE_API_BASE must use http(s): ${u.protocol}`);
+  }
+  if (u.username || u.password) {
+    throw new Error("GITEE_API_BASE must not embed credentials");
+  }
+  return `${u.origin}/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}.git`;
+}
+
+/** Scrubs every non-empty secret string from error output before logging or returning to callers. */
+export function redactSecrets(text: string, secrets: readonly string[]): string {
+  let out = text;
+  for (const s of secrets) {
+    if (s) out = out.split(s).join("[redacted]");
+  }
+  return out;
+}
+
+/**
+ * Builds non-interactive git auth env vars via GIT_CONFIG_* so:
+ * - the token never appears in URLs, CLI args, .git/config or logs;
+ * - Windows Git Credential Manager never pops up or hangs (credential.helper= + GCM_INTERACTIVE=never);
+ * - the Basic Authorization header is scoped strictly to the target HTTP(S) origin.
+ */
+export function gitRemoteAuthEnv(
+  remoteUrl: string,
+  token: string,
+  username = "oauth2",
+): { env: Record<string, string>; secrets: string[] } {
+  const env: Record<string, string> = {
+    GIT_TERMINAL_PROMPT: "0",
+    GCM_INTERACTIVE: "never",
+    GIT_ASKPASS: "echo",
+    GIT_CONFIG_KEY_0: "credential.helper",
+    GIT_CONFIG_VALUE_0: "",
+  };
+  if (/^https?:\/\//i.test(remoteUrl)) {
+    const u = new URL(remoteUrl);
+    if (u.username || u.password) {
+      throw new ToolError("BAD_ARGS", "git remote URL must not embed credentials", 400);
+    }
+    const b64 = Buffer.from(`${username}:${token}`).toString("base64");
+    env.GIT_CONFIG_KEY_1 = `http.${u.origin}/.extraHeader`;
+    env.GIT_CONFIG_VALUE_1 = `Authorization: Basic ${b64}`;
+    env.GIT_CONFIG_COUNT = "2";
+    return { env, secrets: [token, b64] };
+  }
+  if (remoteUrl.startsWith("-")) {
+    throw new ToolError("BAD_ARGS", `unsafe git remote URL: ${JSON.stringify(remoteUrl)}`, 400);
+  }
+  env.GIT_CONFIG_COUNT = "1";
+  return { env, secrets: token ? [token] : [] };
+}
+
 /** Rewrites every ustar header in place (fixing its checksum). Stops at the end-of-archive block. */
 function rewriteTarHeaders(tar: Buffer, edit: (header: Buffer, body: Buffer) => void): Buffer {
   for (let off = 0; off + 512 <= tar.length; ) {
@@ -456,6 +533,12 @@ export interface DockerSandboxOptions {
   pidsLimit?: number;
   timeoutMs?: number;
   exec?: ExecFn;
+  /** When set (e.g. GITEE_MODE=live), fetch remote branches before each run so base_ref uses the latest commit. */
+  remoteSync?: {
+    remoteUrl: string;
+    getToken: () => string;
+    username?: string;
+  };
 }
 
 /** Parses the container's last stdout line as JSON; anything else is a clean 502, not a crash. */
@@ -614,8 +697,55 @@ export function createDockerSandboxDriver(opts: DockerSandboxOptions): SandboxDr
     async run(input) {
       const id = input.containerId;
       assertZeroSecretSandboxEnv(input.env);
-      const ref = assertSafeBaseRef(input.baseRef ?? "HEAD");
-      const baseSha = (await git(["rev-parse", "--verify", "--quiet", "--end-of-options", `${ref}^{commit}`])).stdout.trim();
+      if (input.baseRef !== undefined) assertSafeBaseRef(input.baseRef);
+      if (opts.remoteSync) {
+        const token = opts.remoteSync.getToken();
+        const { env: authEnv, secrets } = gitRemoteAuthEnv(opts.remoteSync.remoteUrl, token, opts.remoteSync.username);
+        const fetched = await exec(
+          "git",
+          [
+            "-c", "safe.directory=*", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+            "-c", "core.excludesFile=/dev/null", "-c", "core.autocrlf=false", "-c", "core.symlinks=true",
+            "--literal-pathspecs", "-C", opts.repoRoot,
+            "fetch", "--prune", "--", opts.remoteSync.remoteUrl, "+refs/heads/*:refs/remotes/origin/*",
+          ],
+          { env: authEnv, timeoutMs: 120_000 },
+        );
+        if (fetched.timedOut) throw new ToolError("SANDBOX_TIMEOUT", "git fetch timed out", 504, true);
+        if (fetched.code !== 0) {
+          throw new ToolError("SANDBOX_HOST_ERROR", `git fetch failed (${fetched.code}): ${redactSecrets(fetched.stderr.slice(0, 300), secrets)}`, 502, true);
+        }
+      }
+      const tryResolveCommit = async (spec: string): Promise<string | null> => {
+        const r = await exec("git", [
+          "-c", "safe.directory=*", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+          "-c", "core.excludesFile=/dev/null", "-c", "core.autocrlf=false", "-c", "core.symlinks=true",
+          "--literal-pathspecs", "-C", opts.repoRoot,
+          "rev-parse", "--verify", "--quiet", "--end-of-options", `${spec}^{commit}`,
+        ]);
+        return r.code === 0 ? r.stdout.trim() : null;
+      };
+      let baseSha: string | null = null;
+      if (opts.remoteSync) {
+        if (input.baseRef) {
+          const ref = assertSafeBaseRef(input.baseRef);
+          // Prefer the freshly fetched remote-tracking branch so base_ref="master" sees the latest remote commit
+          // while leaving the local checkout's working tree untouched.
+          if (!ref.startsWith("origin/") && !ref.startsWith("refs/")) {
+            baseSha = await tryResolveCommit(`refs/remotes/origin/${ref}`);
+          }
+          if (!baseSha) baseSha = await tryResolveCommit(ref);
+        } else {
+          const sym = await exec("git", ["-c", "safe.directory=*", "-C", opts.repoRoot, "symbolic-ref", "--short", "HEAD"]);
+          const branch = sym.code === 0 ? sym.stdout.trim() : "";
+          if (branch) baseSha = await tryResolveCommit(`refs/remotes/origin/${branch}`);
+          if (!baseSha) baseSha = await tryResolveCommit("HEAD");
+        }
+      }
+      if (!baseSha) {
+        const ref = assertSafeBaseRef(input.baseRef ?? "HEAD");
+        baseSha = (await git(["rev-parse", "--verify", "--quiet", "--end-of-options", `${ref}^{commit}`])).stdout.trim();
+      }
       await cleanup(id); // leftovers of an earlier launch with the same key
       mkdirSync(scratch, { recursive: true });
       const archive = await git(["archive", "--format=tar", baseSha], { maxBytes: 512 * 1024 * 1024, timeoutMs: 120_000, binary: true });
