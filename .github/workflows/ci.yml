@@ -9,7 +9,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.ref != format('refs/heads/{0}', github.event.repository.default_branch) }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
 
 jobs:
   verify:
@@ -46,9 +46,6 @@ jobs:
     timeout-minutes: 20
     env:
       COMPOSE_FILES: -f docker-compose.yml -f docker-compose.sandbox.yml -f docker-compose.e2e.yml
-      E2E_ENV: ${{ runner.temp }}/e2e.env
-      E2E_REPO: ${{ runner.temp }}/sandbox-repo
-      E2E_DATA: ${{ runner.temp }}/data
     steps:
       - uses: actions/checkout@v4
 
@@ -58,6 +55,9 @@ jobs:
 
       - name: Prepare sandbox repo and env
         run: |
+          E2E_ENV="$RUNNER_TEMP/e2e.env"
+          E2E_REPO="$RUNNER_TEMP/sandbox-repo"
+          E2E_DATA="$RUNNER_TEMP/data"
           mkdir -p "$E2E_REPO/src" "$E2E_REPO/docs" "$E2E_DATA"
           printf 'export const a = 1;\n' > "$E2E_REPO/src/a.mjs"
           printf '{"inv":1}\n' > "$E2E_REPO/docs/invariants.json"
@@ -81,6 +81,7 @@ jobs:
 
       - name: Start compose stack
         run: |
+          E2E_ENV="$RUNNER_TEMP/e2e.env"
           docker compose --env-file "$E2E_ENV" $COMPOSE_FILES up -d --build
           for i in $(seq 1 60); do
             if curl -sf http://127.0.0.1:4101/health >/dev/null \
@@ -97,14 +98,19 @@ jobs:
           exit 1
 
       - name: Run Docker sandbox E2E
-        run: node scripts/e2e-docker.mjs --env-file "$E2E_ENV"
+        run: node scripts/e2e-docker.mjs --env-file "$RUNNER_TEMP/e2e.env"
 
       - name: Dump logs on failure
         if: failure()
         run: |
-          docker compose --env-file "$E2E_ENV" $COMPOSE_FILES ps -a
-          docker compose --env-file "$E2E_ENV" $COMPOSE_FILES logs --tail=80
+          if [ -f "$RUNNER_TEMP/e2e.env" ]; then
+            docker compose --env-file "$RUNNER_TEMP/e2e.env" $COMPOSE_FILES ps -a
+            docker compose --env-file "$RUNNER_TEMP/e2e.env" $COMPOSE_FILES logs --tail=80
+          fi
 
       - name: Tear down compose stack
         if: always()
-        run: docker compose --env-file "$E2E_ENV" $COMPOSE_FILES down -v --remove-orphans
+        run: |
+          if [ -f "$RUNNER_TEMP/e2e.env" ]; then
+            docker compose --env-file "$RUNNER_TEMP/e2e.env" $COMPOSE_FILES down -v --remove-orphans
+          fi
