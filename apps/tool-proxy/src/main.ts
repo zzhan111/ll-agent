@@ -48,6 +48,7 @@ const sandbox =
               memory: env.SANDBOX_MEMORY || undefined,
               cpus: env.SANDBOX_CPUS || undefined,
               timeoutMs: env.SANDBOX_TIMEOUT_MS ? Number(env.SANDBOX_TIMEOUT_MS) : undefined,
+              allowedBaseBranches: conf.sandboxAllowedBaseBranches,
               remoteSync: conf.giteeLive
                 ? {
                     remoteUrl: giteeGitUrl!,

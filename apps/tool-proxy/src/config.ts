@@ -1,4 +1,4 @@
-import { assertSafeBranchPrefix } from "./sandbox.js";
+import { assertSafeBaseBranchPattern, assertSafeBranchPrefix } from "./sandbox.js";
 import type { Domain } from "./tools.js";
 
 type Env = Record<string, string | undefined>;
@@ -8,6 +8,7 @@ export interface ProxyEnvConfig {
   giteeLive: boolean;
   giteeAutoApprovePr: boolean;
   giteeAllowedBranchPrefixes: string[];
+  sandboxAllowedBaseBranches: string[];
   sandboxDocker: boolean;
   ledgerLive: boolean;
   dingtalkLive: boolean;
@@ -76,10 +77,34 @@ export function resolveProxyEnv(env: Env): ProxyEnvConfig {
     }
   }
 
+  const rawBaseBranches = env.SANDBOX_ALLOWED_BASE_BRANCHES?.trim();
+  const sandboxAllowedBaseBranches = rawBaseBranches
+    ? rawBaseBranches.split(",").map((s) => s.trim())
+    : [];
+  if (domain === "tech") {
+    for (const b of sandboxAllowedBaseBranches) {
+      try {
+        assertSafeBaseBranchPattern(b);
+      } catch (e) {
+        throw new Error(`SANDBOX_ALLOWED_BASE_BRANCHES entry invalid: ${(e as Error).message}`);
+      }
+    }
+  }
+
   const mockFallback =
     domain === "tech"
       ? ["SENTRY_TOKEN", ...(giteeLive ? [] : ["GIT_TOKEN"])]
       : // there is no live ERP integration (write-offs are recorded locally), so its key may stay a mock
         ["ERP_API_KEY", ...(dingtalkLive ? [] : ["DINGTALK_APP_KEY", "DINGTALK_APP_SECRET"])];
-  return { domain, giteeLive, giteeAutoApprovePr, giteeAllowedBranchPrefixes, sandboxDocker, ledgerLive, dingtalkLive, mockFallback };
+  return {
+    domain,
+    giteeLive,
+    giteeAutoApprovePr,
+    giteeAllowedBranchPrefixes,
+    sandboxAllowedBaseBranches,
+    sandboxDocker,
+    ledgerLive,
+    dingtalkLive,
+    mockFallback,
+  };
 }

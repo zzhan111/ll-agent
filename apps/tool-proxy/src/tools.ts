@@ -58,9 +58,12 @@ async function externalOnce<T>(c: HandlerCtx, fromEffect: (payload: any, id: num
   try {
     return await call();
   } catch (e) {
-    // Only a definitive 4xx refusal with no prior remote write proves nothing happened outside;
-    // a 5xx/timeout or post-write 4xx (keepIntent) keeps the intent (OUTCOME_UNKNOWN).
-    if (e instanceof ToolError && e.status >= 400 && e.status < 500 && !e.keepIntent) c.world.abandonExternal(key);
+    // Only a definitive 4xx refusal with no prior remote write — or a strictly read-only pre-write check
+    // (preWrite: true, keepIntent: false) — proves nothing happened outside; any write-stage 5xx/timeout or
+    // post-write error (keepIntent: true) keeps the intent (OUTCOME_UNKNOWN) (G5-S4).
+    if (e instanceof ToolError && !e.keepIntent && ((e.status >= 400 && e.status < 500) || e.preWrite)) {
+      c.world.abandonExternal(key);
+    }
     throw e;
   }
 }
@@ -168,6 +171,7 @@ export const TECH_TOOLS: ProxyTool[] = [
         prNumber,
         candidateSha: String(a.candidateSha),
         mergeMethod,
+        taskId: c.taskId,
         idemKey: c.idempotencyKey!,
         now: c.now,
         token,

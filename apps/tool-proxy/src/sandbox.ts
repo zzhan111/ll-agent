@@ -376,6 +376,27 @@ export function assertSafeBranchPrefix(prefix: string): string {
   return prefix;
 }
 
+/**
+ * Validates a SANDBOX_ALLOWED_BASE_BRANCHES entry: either an exact safe branch name (e.g. "master", "main")
+ * or a prefix pattern ending in "/*" (e.g. "release/*") (G5-M2).
+ */
+export function assertSafeBaseBranchPattern(pattern: string): string {
+  if (!pattern) {
+    throw new ToolError("BAD_ARGS", `base branch allowlist entry must not be empty`, 400);
+  }
+  if (pattern.endsWith("/*")) {
+    assertSafeBranchPrefix(pattern.slice(0, -1));
+    return pattern;
+  }
+  return assertSafeBranchName(pattern);
+}
+
+/** Returns true when `allowlist` is empty (unrestricted) or `branch` matches an exact name or `prefix/*` entry. */
+export function isAllowedBaseBranch(branch: string, allowlist: readonly string[]): boolean {
+  if (!allowlist.length) return true;
+  return allowlist.some((p) => (p.endsWith("/*") ? branch.startsWith(p.slice(0, -1)) : branch === p));
+}
+
 /** Returns the commit SHA from `git ls-remote` output matching `expectedRef` exactly (avoids suffix tail-matching). */
 export function lsRemoteExactRefSha(stdout: string, expectedRef: string): string | undefined {
   for (const line of stdout.split(/\r?\n/)) {
@@ -627,6 +648,8 @@ export interface DockerSandboxOptions {
   pidsLimit?: number;
   timeoutMs?: number;
   exec?: ExecFn;
+  /** Optional allowlist of trusted base branch names or `prefix/*` patterns (empty = unrestricted) (G5-M2). */
+  allowedBaseBranches?: string[];
   /** When set (e.g. GITEE_MODE=live), fetch remote branches before each run so base_ref uses the latest commit. */
   remoteSync?: {
     remoteUrl: string;
@@ -673,6 +696,7 @@ export function createDockerSandboxDriver(opts: DockerSandboxOptions): SandboxDr
   const [uid, gid] = user.split(":").map(Number) as [number, number];
   if (!/^\d+:\d+$/.test(user) || uid === 0 || uid > MAX_TAR_ID || gid > MAX_TAR_ID)
     throw new Error(`sandbox user must be a numeric non-root uid:gid (ids up to ${MAX_TAR_ID}), got ${user}`);
+  const allowedBaseBranches = (opts.allowedBaseBranches ?? []).map((p) => assertSafeBaseBranchPattern(p));
   const outDir = (id: string) => join(scratch, id);
   const indexFile = (id: string) => join(scratch, `${id}.index`);
 
@@ -823,7 +847,10 @@ export function createDockerSandboxDriver(opts: DockerSandboxOptions): SandboxDr
               400,
             );
           }
-          if (/^(?:refs|origin|tags|heads|remotes)\//i.test(rawRef) || /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(rawRef)) {
+          // Unconditionally refuse >=7-char hex strings (Git's default minimum abbreviated SHA length) so remote
+          // tag/PR commits never create a hijack blind spot, while 4..6-char branch names like "2026"/"cafe" stay
+          // usable without DoS-prone --disambiguate checks (G5-M2).
+          if (/^(?:refs|origin|tags|heads|remotes)\//i.test(rawRef) || /^[0-9a-f]{7,64}$/i.test(rawRef)) {
             throw new ToolError(
               "BAD_ARGS",
               `base_ref ${JSON.stringify(rawRef)} must be an explicit branch name in remote-sync mode (not a SHA, tag, or ref prefix)`,
@@ -845,6 +872,13 @@ export function createDockerSandboxDriver(opts: DockerSandboxOptions): SandboxDr
             throw new ToolError("BAD_ARGS", "sandbox repo is in detached HEAD; specify an explicit base_ref branch", 400);
           }
           branchToSync = assertSafeBranchName(checkedOut);
+        }
+        if (!isAllowedBaseBranch(branchToSync, allowedBaseBranches)) {
+          throw new ToolError(
+            "BASE_BRANCH_NOT_ALLOWED",
+            `base_ref ${JSON.stringify(branchToSync)} is not in SANDBOX_ALLOWED_BASE_BRANCHES (${allowedBaseBranches.join(", ")})`,
+            403,
+          );
         }
 
         const token = opts.remoteSync.getToken();
@@ -890,40 +924,36 @@ export function createDockerSandboxDriver(opts: DockerSandboxOptions): SandboxDr
         if (!resolved) {
           throw new ToolError("BAD_ARGS", `remote branch ${JSON.stringify(branchToSync)} not found on origin`, 400);
         }
-        // Reject 4..39-char hex names that actually match an existing commit OID in the repo (abbreviated SHA collision),
-        // while allowing legitimate numeric/hex branch names such as "2026", "cafe", or "20261211" (G3-S2).
-        if (input.baseRef !== undefined && /^[0-9a-f]{4,39}$/i.test(branchToSync)) {
-          // Fail closed: if git cannot answer, the name is refused rather than trusted (G4-M3).
-          const dis = await exec("git", [...hardenedGit, "rev-parse", `--disambiguate=${branchToSync}`], { timeoutMs: 30_000 });
-          if (dis.timedOut) throw new ToolError("SANDBOX_TIMEOUT", "git rev-parse --disambiguate timed out", 504, true);
-          if (dis.code !== 0) {
-            throw new ToolError("SANDBOX_HOST_ERROR", `git rev-parse --disambiguate failed (${dis.code}): ${summarizeStderr(dis.stderr, 300)}`, 502, true);
-          }
-          const oids = dis.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-          if (oids.length) {
-            // One subprocess for every candidate object instead of one rev-parse per OID.
-            const types = await exec("git", [...hardenedGit, "cat-file", "--batch-check=%(objecttype)"], {
-              input: Buffer.from(oids.map((o) => `${o}^{commit}`).join("\n") + "\n"),
-              timeoutMs: 30_000,
-            });
-            if (types.timedOut) throw new ToolError("SANDBOX_TIMEOUT", "git cat-file timed out", 504, true);
-            if (types.code !== 0) {
-              throw new ToolError("SANDBOX_HOST_ERROR", `git cat-file failed (${types.code}): ${summarizeStderr(types.stderr, 300)}`, 502, true);
-            }
-            if (types.stdout.split(/\r?\n/).some((l) => l.trim() === "commit")) {
-              throw new ToolError(
-                "BAD_ARGS",
-                `base_ref ${JSON.stringify(branchToSync)} collides with a commit SHA; pass a non-ambiguous branch name`,
-                400,
-              );
-            }
-          }
-        }
         baseSha = resolved;
         baseBranch = branchToSync;
       } else {
-        const ref = assertSafeBaseRef(input.baseRef ?? "HEAD");
-        baseSha = (await git(["rev-parse", "--verify", "--quiet", "--end-of-options", `${ref}^{commit}`])).stdout.trim();
+        if (allowedBaseBranches.length) {
+          let localBranch: string;
+          if (input.baseRef !== undefined) {
+            localBranch = assertSafeBranchName(input.baseRef);
+          } else {
+            const sym = await exec("git", [...hardenedGit, "symbolic-ref", "--short", "HEAD"]);
+            const checkedOut = sym.code === 0 ? sym.stdout.trim() : "";
+            if (!checkedOut) {
+              throw new ToolError("BAD_ARGS", "sandbox repo is in detached HEAD; specify an explicit base_ref branch", 400);
+            }
+            localBranch = assertSafeBranchName(checkedOut);
+          }
+          if (!isAllowedBaseBranch(localBranch, allowedBaseBranches)) {
+            throw new ToolError(
+              "BASE_BRANCH_NOT_ALLOWED",
+              `base_ref ${JSON.stringify(localBranch)} is not in SANDBOX_ALLOWED_BASE_BRANCHES (${allowedBaseBranches.join(", ")})`,
+              403,
+            );
+          }
+          const resolved = await tryResolve(`refs/heads/${localBranch}^{commit}`);
+          if (!resolved) throw new ToolError("BAD_ARGS", `branch ${JSON.stringify(localBranch)} not found`, 400);
+          baseSha = resolved;
+          baseBranch = localBranch;
+        } else {
+          const ref = assertSafeBaseRef(input.baseRef ?? "HEAD");
+          baseSha = (await git(["rev-parse", "--verify", "--quiet", "--end-of-options", `${ref}^{commit}`])).stdout.trim();
+        }
       }
       await cleanup(id); // leftovers of an earlier launch with the same key
       mkdirSync(scratch, { recursive: true });

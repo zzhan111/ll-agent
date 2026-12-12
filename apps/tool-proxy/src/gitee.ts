@@ -32,16 +32,26 @@ export interface GiteeAdapter {
     prNumber: number;
     candidateSha: string;
     mergeMethod?: string;
+    taskId?: string;
     idemKey: string;
     now: number;
     token: string;
     world: ProxyDb;
   }): Promise<{ merged: boolean; prNumber: number; candidateSha: string }>;
   /**
-   * Live mode with a local sandbox repo only: the same base checks `git_create_pr` runs before pushing (sandbox base
-   * branch, ancestry, simulated merge into the current remote base). Returns the paths the merge would change.
+   * Live mode with a local sandbox repo only: the same base checks `git_create_pr` and `git_merge_pr` run before
+   * pushing/merging (sandbox base branch, ancestry, simulated merge into the current remote base). Pass `base` for
+   * `git_create_pr` or `prNumber` for `git_merge_pr`. Returns the paths the merge would change.
    */
-  previewCandidate?(o: { candidateSha: string; base: string; taskId: string; token: string; world: ProxyDb }): Promise<{
+  previewCandidate?(o: {
+    candidateSha: string;
+    base?: string;
+    prNumber?: number;
+    taskId: string;
+    token: string;
+    world: ProxyDb;
+    timeoutMs?: number;
+  }): Promise<{
     base: string;
     baseSha: string;
     paths: string[];
@@ -225,7 +235,8 @@ export function createLiveGiteeAdapter(opts: LiveGiteeOptions): GiteeAdapter {
     throw new Error("allowedBranchPrefixes must not be empty");
   }
   for (const p of allowedPrefixes) assertSafeBranchPrefix(p);
-  const call = (url: string, init: RequestInit = {}) => doFetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
+  const call = (url: string, init: RequestInit = {}, reqTimeoutMs = timeoutMs) =>
+    doFetch(url, { ...init, signal: AbortSignal.timeout(reqTimeoutMs) });
   const tokenSecrets = (token?: string) => {
     if (!token) return [];
     const user = opts.gitUsername ?? "oauth2";
@@ -237,19 +248,99 @@ export function createLiveGiteeAdapter(opts: LiveGiteeOptions): GiteeAdapter {
     "-c", "core.excludesFile=/dev/null", "-c", "core.autocrlf=false", "-c", "gc.auto=0",
     "-C", repoRoot,
   ];
+  const isolatedGitEnv = (): Record<string, string> => ({
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null",
+  });
 
   /**
-   * Binds a sandbox candidate to the PR target branch before anything is pushed (G3-M4, G4-M1):
+   * Fetches a Gitee PR and verifies state=open and head.sha === candidateSha.
+   * When `keepIntent` is false (pre-write read-only check), errors set `preWrite: true` so transient 5xx/timeouts
+   * do not lock `external_intents` (G5-S4).
+   */
+  async function fetchOpenPr(
+    prNumber: number,
+    candidateSha: string,
+    token: string,
+    keepIntent: boolean,
+    reqTimeoutMs = timeoutMs,
+  ): Promise<any> {
+    const secrets = tokenSecrets(token);
+    const prPath = `${repoUrl}/pulls/${encodeURIComponent(String(prNumber))}`;
+    const preWrite = !keepIntent;
+    let getRes: Response;
+    try {
+      getRes = await call(prPath, { headers: { authorization: `Bearer ${token}` } }, reqTimeoutMs);
+    } catch (e) {
+      const timedOut = (e as Error)?.name === "TimeoutError" || (e as Error)?.name === "AbortError";
+      throw new ToolError(
+        "GITEE_ERROR",
+        `gitee get PR #${prNumber} ${timedOut ? "timed out" : `failed: ${redactSecrets(String((e as Error)?.message ?? e), secrets).slice(0, 200)}`}`,
+        timedOut ? 504 : 502,
+        false,
+        keepIntent,
+        preWrite,
+      );
+    }
+    if (!getRes.ok) {
+      const reason = await readGiteeError(getRes, secrets);
+      throw new ToolError(
+        "GITEE_ERROR",
+        formatGiteeError(`gitee get PR #${prNumber}`, getRes.status, reason),
+        getRes.status >= 400 && getRes.status < 500 ? getRes.status : 502,
+        false,
+        keepIntent,
+        preWrite,
+      );
+    }
+    const pr = (await getRes.json().catch(() => ({}))) as any;
+    if (pr.state !== "open") throw new ToolError("PR_NOT_OPEN", `PR #${prNumber} is ${String(pr.state)}, not open`, 409, false, keepIntent, preWrite);
+    const currentHead = pr.head?.sha;
+    if (!currentHead || currentHead !== candidateSha) {
+      throw new ToolError(
+        "HEAD_SHA_MISMATCH",
+        `PR #${prNumber} head sha ${String(currentHead)} != approved ${candidateSha}`,
+        409,
+        false,
+        keepIntent,
+        preWrite,
+      );
+    }
+    return pr;
+  }
+
+  /**
+   * Binds a sandbox candidate to the PR target branch before pushing or merging (G3-M4, G4-M1, G5-M1):
    * - the sandbox must have been built from `baseName` itself (recorded host-side as baseBranch);
    * - its base commit must be the current remote tip of `baseName` or an ancestor of it;
-   * - when the tip moved on, `git merge-tree` simulates the merge (rename detection included) and every path the merge
-   *   changes relative to the tip must be one the host fence already verified, and none may be protected.
+   * - when the tip moved on, `git merge-tree` simulates the merge (rename & directory-rename detection explicitly
+   *   enabled, host gitconfig isolated) and every path the merge changes relative to the tip must be one the host
+   *   fence already verified, and none may be protected.
    * Returns the paths the PR would change against the current tip.
    */
-  async function verifyCandidate(candidateSha: string, baseName: string, token: string, world: ProxyDb, taskId?: string) {
+  async function verifyCandidate(
+    candidateSha: string,
+    baseName: string,
+    token: string,
+    world: ProxyDb,
+    taskId?: string,
+    vOpts: { keepIntent?: boolean; gitTimeoutMs?: number } = {},
+  ) {
     const repoRoot = opts.repoRoot!;
+    const keepIntent = Boolean(vOpts.keepIntent);
+    const preWrite = !keepIntent;
+    const gitTimeoutMs = vOpts.gitTimeoutMs ?? 60_000;
+    const localEnv = isolatedGitEnv();
+
     if (!FULL_SHA_RE.test(candidateSha)) {
-      throw new ToolError("BAD_ARGS", `candidateSha must be a full 40- or 64-character lowercase hex SHA, got ${JSON.stringify(candidateSha)}`, 400);
+      throw new ToolError(
+        "BAD_ARGS",
+        `candidateSha must be a full 40- or 64-character lowercase hex SHA, got ${JSON.stringify(candidateSha)}`,
+        400,
+        false,
+        keepIntent,
+        preWrite,
+      );
     }
     const ev = taskId ? world.sandboxEvidence(taskId, candidateSha) : undefined;
     if (!ev || !ev.baseSha || !FULL_SHA_RE.test(ev.baseSha)) {
@@ -257,66 +348,109 @@ export function createLiveGiteeAdapter(opts: LiveGiteeOptions): GiteeAdapter {
         "UNVERIFIED_CANDIDATE",
         `candidateSha ${candidateSha} has no completed sandbox record with baseSha for task ${taskId ?? "<missing>"}`,
         403,
+        false,
+        keepIntent,
+        preWrite,
       );
     }
     const baseGit = baseGitArgs(repoRoot);
-    const resolved = await exec("git", [...baseGit, "rev-parse", "--verify", "--quiet", "--end-of-options", `${candidateSha}^{commit}`]);
+    const resolved = await exec(
+      "git",
+      [...baseGit, "rev-parse", "--verify", "--quiet", "--end-of-options", `${candidateSha}^{commit}`],
+      { env: localEnv, timeoutMs: gitTimeoutMs },
+    );
     if (resolved.code !== 0 || resolved.stdout.trim() !== candidateSha) {
-      throw new ToolError("CANDIDATE_NOT_FOUND", `candidate commit ${candidateSha} not found in local sandbox repo`, 400);
+      throw new ToolError(
+        "CANDIDATE_NOT_FOUND",
+        `candidate commit ${candidateSha} not found in local sandbox repo`,
+        400,
+        false,
+        keepIntent,
+        preWrite,
+      );
     }
     const { env: authEnv, secrets } = gitRemoteAuthEnv(gitRemoteUrl, token, opts.gitUsername);
     const hostFail = (what: string, r: { code: number; stderr: string; timedOut?: boolean }) =>
       r.timedOut
-        ? new ToolError("GIT_PUSH_FAILED", `${what} timed out`, 504)
-        : new ToolError("GIT_PUSH_FAILED", `${what} failed (${r.code}): ${summarizeStderr(redactSecrets(r.stderr, secrets), 300)}`, 502);
+        ? new ToolError("GIT_PUSH_FAILED", `${what} timed out`, 504, false, keepIntent, preWrite)
+        : new ToolError("GIT_PUSH_FAILED", `${what} failed (${r.code}): ${summarizeStderr(redactSecrets(r.stderr, secrets), 300)}`, 502, false, keepIntent, preWrite);
 
     // Exact commit of the remote target branch (exact ref match, no suffix tail-matching).
     const lsBase = await exec("git", [...baseGit, "ls-remote", "--heads", "--", gitRemoteUrl, `refs/heads/${baseName}`], {
       env: authEnv,
-      timeoutMs: 60_000,
+      timeoutMs: gitTimeoutMs,
     });
     if (lsBase.timedOut || lsBase.code !== 0) throw hostFail(`git ls-remote for base ${baseName}`, lsBase);
     const remoteBaseSha = lsRemoteExactRefSha(lsBase.stdout, `refs/heads/${baseName}`);
     if (!remoteBaseSha) {
-      throw new ToolError("BAD_ARGS", `target base branch ${JSON.stringify(baseName)} does not exist on remote`, 400);
+      throw new ToolError("BAD_ARGS", `target base branch ${JSON.stringify(baseName)} does not exist on remote`, 400, false, keepIntent, preWrite);
     }
     if (ev.baseBranch !== baseName) {
       throw new ToolError(
         "BASE_MISMATCH",
         `sandbox was built from ${ev.baseBranch ? `branch ${JSON.stringify(ev.baseBranch)}` : "an unrecorded base branch"}, not the PR target ${JSON.stringify(baseName)}; rerun sandbox_run_blueprint with base_ref ${JSON.stringify(baseName)}`,
         403,
+        false,
+        keepIntent,
+        preWrite,
       );
     }
     if (ev.baseSha === remoteBaseSha) return { baseSha: remoteBaseSha, paths: [...ev.changedFiles], authEnv, secrets, baseGit };
 
     // Objects only: no ref, no FETCH_HEAD, so this never races sandbox fetches on refs/remotes/origin/* (G4-S3).
-    const haveBase = await exec("git", [...baseGit, "rev-parse", "--verify", "--quiet", "--end-of-options", `${remoteBaseSha}^{commit}`]);
+    const haveBase = await exec(
+      "git",
+      [...baseGit, "rev-parse", "--verify", "--quiet", "--end-of-options", `${remoteBaseSha}^{commit}`],
+      { env: localEnv, timeoutMs: gitTimeoutMs },
+    );
     if (haveBase.code !== 0 || haveBase.stdout.trim() !== remoteBaseSha) {
       const fetchedBase = await exec(
         "git",
         [...baseGit, "fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--", gitRemoteUrl, `refs/heads/${baseName}`],
-        { env: authEnv, timeoutMs: 60_000 },
+        { env: authEnv, timeoutMs: gitTimeoutMs },
       );
       if (fetchedBase.timedOut || fetchedBase.code !== 0) throw hostFail(`git fetch for base ${baseName}`, fetchedBase);
     }
-    const isAncestor = await exec("git", [...baseGit, "merge-base", "--is-ancestor", "--", ev.baseSha, remoteBaseSha]);
+    const isAncestor = await exec(
+      "git",
+      [...baseGit, "merge-base", "--is-ancestor", "--", ev.baseSha, remoteBaseSha],
+      { env: localEnv, timeoutMs: gitTimeoutMs },
+    );
     if (isAncestor.code === 1) {
       throw new ToolError(
         "BASE_MISMATCH",
         `sandbox baseSha ${ev.baseSha.slice(0, 12)} is not an ancestor of target base branch ${JSON.stringify(baseName)} (${remoteBaseSha.slice(0, 12)})`,
         403,
+        false,
+        keepIntent,
+        preWrite,
       );
     }
     if (isAncestor.code !== 0) throw hostFail("git merge-base check", isAncestor);
 
-    // Simulate the merge into the current tip; renames on the base side can move the sandbox edit to another path (G4-M1).
-    const merged = await exec("git", [...baseGit, "merge-tree", "--write-tree", "--no-messages", remoteBaseSha, candidateSha], { timeoutMs: 60_000 });
+    // Simulate the merge into the current tip with host gitconfig isolated and rename detection explicitly enabled (G4-M1, G5-S1).
+    const merged = await exec(
+      "git",
+      [...baseGit, "-c", "merge.renames=true", "-c", "merge.directoryRenames=conflict", "merge-tree", "--write-tree", "--no-messages", remoteBaseSha, candidateSha],
+      { env: localEnv, timeoutMs: gitTimeoutMs },
+    );
     if (merged.code === 1) {
-      throw new ToolError("BASE_MISMATCH", `candidate ${candidateSha.slice(0, 12)} conflicts with ${JSON.stringify(baseName)} (${remoteBaseSha.slice(0, 12)})`, 409);
+      throw new ToolError(
+        "BASE_MISMATCH",
+        `candidate ${candidateSha.slice(0, 12)} conflicts with ${JSON.stringify(baseName)} (${remoteBaseSha.slice(0, 12)})`,
+        409,
+        false,
+        keepIntent,
+        preWrite,
+      );
     }
     const mergedTree = merged.stdout.split(/\r?\n/)[0]?.trim() ?? "";
     if (merged.timedOut || merged.code !== 0 || !FULL_SHA_RE.test(mergedTree)) throw hostFail("git merge-tree", merged);
-    const diff = await exec("git", [...baseGit, "diff-tree", "-r", "--name-only", "--no-renames", "-z", remoteBaseSha, mergedTree]);
+    const diff = await exec(
+      "git",
+      [...baseGit, "diff-tree", "-r", "--name-only", "--no-renames", "-z", remoteBaseSha, mergedTree],
+      { env: localEnv, timeoutMs: gitTimeoutMs },
+    );
     if (diff.timedOut || diff.code !== 0) throw hostFail("git diff-tree", diff);
     const paths = diff.stdout.split("\0").filter(Boolean);
     const verified = new Set(ev.changedFiles);
@@ -326,6 +460,9 @@ export function createLiveGiteeAdapter(opts: LiveGiteeOptions): GiteeAdapter {
         "BASE_MISMATCH",
         `merging into ${JSON.stringify(baseName)} would change paths the sandbox fence never verified: ${bad.slice(0, 10).join(", ")}`,
         403,
+        false,
+        keepIntent,
+        preWrite,
       );
     }
     return { baseSha: remoteBaseSha, paths, authEnv, secrets, baseGit };
@@ -351,11 +488,11 @@ export function createLiveGiteeAdapter(opts: LiveGiteeOptions): GiteeAdapter {
     }
     if (pushed.code !== 0) {
       // Classify on git's own porcelain lines; redact BEFORE truncating anything returned to the caller (G-M1, G3-M2).
-      // The porcelain `!` lines carry the rejection reason, so they lead the summary (G4-S2).
+      // Append porcelain `!` lines AFTER fullStderr so summarizeStderr's tail slice preserves the rejection reason (G5-S2).
       const fullStdout = redactSecrets(pushed.stdout, secrets);
       const fullStderr = redactSecrets(pushed.stderr, secrets);
       const statusLines = fullStdout.split(/\r?\n/).filter((l) => l.startsWith("!\t")).map((l) => l.replace(/\t/g, " "));
-      const summary = summarizeStderr([...statusLines, fullStderr].filter(Boolean).join("\n") || fullStdout, 300);
+      const summary = summarizeStderr([fullStderr, ...statusLines].filter(Boolean).join("\n") || fullStdout, 300);
       if (isPorcelainRefRejected(pushed.stdout, pushed.stderr, pushed.code, branch)) {
         // Definitive porcelain refusal for the target ref with zero updates written: release external_intents.
         throw new ToolError("GIT_PUSH_REJECTED", `git push to ${branch} rejected: ${summary}`, 409, false, false);
@@ -379,9 +516,42 @@ export function createLiveGiteeAdapter(opts: LiveGiteeOptions): GiteeAdapter {
   return {
     ...(opts.repoRoot
       ? {
-          async previewCandidate({ candidateSha, base, taskId, token, world }: { candidateSha: string; base: string; taskId: string; token: string; world: ProxyDb }) {
-            const baseName = assertSafeBranchName(base);
-            const { baseSha, paths } = await verifyCandidate(candidateSha, baseName, token, world, taskId);
+          async previewCandidate({
+            candidateSha,
+            base,
+            prNumber,
+            taskId,
+            token,
+            world,
+            timeoutMs: previewTimeoutMs,
+          }: {
+            candidateSha: string;
+            base?: string;
+            prNumber?: number;
+            taskId: string;
+            token: string;
+            world: ProxyDb;
+            timeoutMs?: number;
+          }) {
+            const stepTimeout = previewTimeoutMs ?? 8_000;
+            let baseName: string;
+            if (prNumber !== undefined) {
+              const n = parsePositivePrNumber(prNumber);
+              if (n === null) throw new ToolError("BAD_ARGS", `invalid prNumber: ${JSON.stringify(prNumber)}`, 400);
+              const pr = await fetchOpenPr(n, candidateSha, token, false, stepTimeout);
+              const rawBase = pr?.base?.ref;
+              if (typeof rawBase !== "string" || !rawBase.trim()) {
+                throw new ToolError("BASE_MISMATCH", `PR #${n} is missing base.ref`, 403);
+              }
+              baseName = assertSafeBranchName(rawBase);
+            } else if (base !== undefined) {
+              baseName = assertSafeBranchName(base);
+            } else {
+              throw new ToolError("BAD_ARGS", "previewCandidate requires base or prNumber", 400);
+            }
+            const { baseSha, paths } = await verifyCandidate(candidateSha, baseName, token, world, taskId, {
+              gitTimeoutMs: stepTimeout,
+            });
             return { base: baseName, baseSha, paths };
           },
         }
@@ -499,42 +669,39 @@ export function createLiveGiteeAdapter(opts: LiveGiteeOptions): GiteeAdapter {
       world.record(idemKey, "git", "pull_request", { title, branch: safeBranch, ...result }, now);
       return result;
     },
-    async mergePullRequest({ prNumber, candidateSha, mergeMethod, idemKey, now, token, world }) {
+    async mergePullRequest({ prNumber, candidateSha, mergeMethod, taskId, idemKey, now, token, world }) {
       if (!FULL_SHA_RE.test(candidateSha)) {
         throw new ToolError("BAD_ARGS", `candidateSha must be a full 40- or 64-character lowercase hex SHA, got ${JSON.stringify(candidateSha)}`, 400);
       }
       const secrets = tokenSecrets(token);
       const prPath = `${repoUrl}/pulls/${encodeURIComponent(String(prNumber))}`;
-      const fetchPr = async (keepIntent: boolean) => {
-        const getRes = await call(prPath, {
-          headers: { authorization: `Bearer ${token}` },
-        });
-        if (!getRes.ok) {
-          const reason = await readGiteeError(getRes, secrets);
+      const verifyPrBase = async (prObj: any, keepIntent: boolean) => {
+        if (!opts.repoRoot) return;
+        const rawBase = prObj?.base?.ref;
+        if (typeof rawBase !== "string" || !rawBase.trim()) {
           throw new ToolError(
-            "GITEE_ERROR",
-            formatGiteeError(`gitee get PR #${prNumber}`, getRes.status, reason),
-            getRes.status >= 400 && getRes.status < 500 ? getRes.status : 502,
+            "BASE_MISMATCH",
+            `PR #${prNumber} is missing base.ref; refusing to merge without verifying target base`,
+            403,
             false,
             keepIntent,
+            !keepIntent,
           );
         }
-        const pr = (await getRes.json().catch(() => ({}))) as any;
-        if (pr.state !== "open") throw new ToolError("PR_NOT_OPEN", `PR #${prNumber} is ${String(pr.state)}, not open`, 409, false, keepIntent);
-        const currentHead = pr.head?.sha;
-        if (!currentHead || currentHead !== candidateSha) {
-          throw new ToolError(
-            "HEAD_SHA_MISMATCH",
-            `PR #${prNumber} head sha ${String(currentHead)} != approved ${candidateSha}`,
-            409,
-            false,
-            keepIntent,
-          );
+        let baseRef: string;
+        try {
+          baseRef = assertSafeBranchName(rawBase);
+        } catch (e) {
+          throw new ToolError("BASE_MISMATCH", `PR #${prNumber} has unsafe base.ref: ${(e as Error).message}`, 403, false, keepIntent, !keepIntent);
         }
-        return pr;
+        await verifyCandidate(candidateSha, baseRef, token, world, taskId, { keepIntent });
       };
 
-      const pr = await fetchPr(false);
+      const pr = await fetchOpenPr(prNumber, candidateSha, token, false);
+      // G5-M1: re-verify base branch & simulated merge before any write (/review, /test, /merge) so renames or PR
+      // retargeting during the create->merge window cannot bypass T17 protected-path or owned_paths fences.
+      await verifyPrBase(pr, false);
+
       let didMutate = false;
       if (opts.autoApprovePr) {
         const authJson = { "content-type": "application/json", authorization: `Bearer ${token}` };
@@ -571,8 +738,9 @@ export function createLiveGiteeAdapter(opts: LiveGiteeOptions): GiteeAdapter {
           didMutate = true;
         }
         if (didMutate) {
-          // Re-verify PR state & head SHA after /review or /test before calling /merge to narrow TOCTOU (G-M4).
-          await fetchPr(true);
+          // Re-verify PR state, head SHA, and base merge simulation after /review or /test before /merge (G-M4, G5-M1).
+          const prAfter = await fetchOpenPr(prNumber, candidateSha, token, true);
+          await verifyPrBase(prAfter, true);
         }
       }
       const mergeRes = await call(`${prPath}/merge`, {

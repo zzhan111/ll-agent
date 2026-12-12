@@ -44,6 +44,7 @@ services:
       SANDBOX_MEMORY: "${SANDBOX_MEMORY:-2g}"
       SANDBOX_CPUS: "${SANDBOX_CPUS:-2}"
       SANDBOX_TIMEOUT_MS: "${SANDBOX_TIMEOUT_MS:-600000}"
+      SANDBOX_ALLOWED_BASE_BRANCHES: "${SANDBOX_ALLOWED_BASE_BRANCHES:-}"
       SANDBOX_MAX_CONCURRENT: "${SANDBOX_MAX_CONCURRENT:-1}"   # >1 lets concurrent sandboxes reach each other on ll-sandbox
       SANDBOX_SCRATCH_DIR: /tmp/ll-sandbox   # never under /data: the SQLite backup walks that tree
       DOCKER_HOST: unix:///var/run/docker.sock

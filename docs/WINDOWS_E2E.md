@@ -140,6 +140,7 @@ docker compose -f docker-compose.yml -f docker-compose.sandbox.yml up -d --build
 | `FINANCE_DINGTALK_ROBOT_CODE` | 否 | 财务外发消息用的机器人编码；不填沿用 `DINGTALK_ROBOT_CODE` |
 | `GITEE_MODE=live`、`GITEE_OWNER`、`GITEE_REPO`、`GIT_TOKEN` | 技术域 | Gitee 机器人账号的私人令牌（须为仓库管理员，专用单仓最小授权）。标准部署须完成两项仓库设置：①「管理 → Pull Requests 设置」将**审查人数、测试人数设为 `0`**；② 对主干及发布分支调用 `PUT /branches/<branch>/setting` 设 `{"wildcard":"<branch>","pusher":"none","merger":"admin","mode":"standard"}`（见 INTRANET_DEPLOY.md §3） |
 | `GITEE_ALLOWED_BRANCH_PREFIXES` | 否 | `git_create_pr` 允许推送的源分支前缀（逗号分隔，须以 `/` 结尾），默认 `ll/` |
+| `SANDBOX_ALLOWED_BASE_BRANCHES` | 否 | 可选沙箱 `base_ref` 白名单（逗号分隔，支持精确分支名与 `prefix/*`，如 `master,main,release/*`）；默认空不限制，多成员仓库建议显式配置 |
 | `GITEE_AUTO_APPROVE_PR` | 否 | **备选开关**，默认 `disabled`（标准部署保持关闭，在 Gitee 仓库把审查/测试人数设为 `0`）。仅当必须保留 Gitee 审查/测试计数时可设为 `enabled`；**打开后机器人会在人类同意合并后用管理员权限代过 Gitee 审查与测试**（审批卡会显式提示，且在 merge 前复查 `head.sha`） |
 | `GITEE_GIT_URL` / `GITEE_GIT_USERNAME` | 否 | 可选覆盖 git 远程 HTTPS 地址与 Basic 认证用户名（默认 `oauth2`），供沙箱运行前 `git fetch` 与建 PR 前自动 `git push` 使用 |
 | `LLM_MODE=openai`、`LLM_UPSTREAM`、`LLM_API_KEY`、`LLM_MODEL` | 是 | 模型网关；`SANDBOX_LLM_UPSTREAM` 可单独给沙箱指定推理端点 |

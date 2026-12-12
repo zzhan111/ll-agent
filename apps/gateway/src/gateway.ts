@@ -506,13 +506,27 @@ export function createGatewayRuntime(cfg: GatewayConfig) {
     const a = (args && typeof args === "object" ? args : {}) as Record<string, unknown>;
     const sha = a.candidateSha;
     if (typeof sha !== "string" || !sha) return { facts: NO_MACHINE_FACTS, giteeAutoApprovePr: false };
-    // The tool name comes from the outbox row, never from the (untrusted) args (G4-M1). The proxy refuses a
-    // non-string base for git_create_pr, so the target branch shown here is the one the PR is opened against.
-    const targetBase = tool === "git_create_pr" ? (typeof a.base === "string" && a.base ? a.base : "master") : null;
-    const q = targetBase ? `?base=${encodeURIComponent(targetBase)}` : "";
-    const r = await callJson(`${trim(cfg.proxyUrls[domain])}/v1/_sandbox/${encodeURIComponent(taskId)}/${encodeURIComponent(sha)}${q}`, {
-      headers: { authorization: `Bearer ${cfg.adminToken}` },
-    });
+    // The tool name comes from the outbox row, never from the (untrusted) args (G4-M1).
+    // Do not silently default a non-string base to "master" (G5-S3); for git_merge_pr pass ?prNumber= so the proxy
+    // computes a simulated-merge preview against the PR's live base branch (G5-M1).
+    const badBaseArg = tool === "git_create_pr" && a.base !== undefined && a.base !== null && typeof a.base !== "string";
+    const targetBase = tool === "git_create_pr" && !badBaseArg ? (typeof a.base === "string" && a.base ? a.base : "master") : null;
+    const rawPr = tool === "git_merge_pr" ? a.pr_number : undefined;
+    const validPrNum =
+      typeof rawPr === "number"
+        ? Number.isSafeInteger(rawPr) && rawPr > 0
+          ? rawPr
+          : null
+        : typeof rawPr === "string" && /^[1-9]\d*$/.test(rawPr) && Number.isSafeInteger(Number(rawPr))
+          ? Number(rawPr)
+          : null;
+    const q = targetBase ? `?base=${encodeURIComponent(targetBase)}` : validPrNum !== null ? `?prNumber=${validPrNum}` : "";
+    const lookupTimeoutMs = q ? Math.max(requestTimeoutMs, 45_000) : requestTimeoutMs;
+    const r = await callJson(
+      `${trim(cfg.proxyUrls[domain])}/v1/_sandbox/${encodeURIComponent(taskId)}/${encodeURIComponent(sha)}${q}`,
+      { headers: { authorization: `Bearer ${cfg.adminToken}` } },
+      lookupTimeoutMs,
+    );
     if (r.status === 404) {
       return {
         facts: { ...NO_MACHINE_FACTS, artifactHash: sha, checksSummary: "⚠ 代理没有该 SHA 的沙箱检查记录，产物未经机器验证" },
@@ -524,10 +538,16 @@ export function createGatewayRuntime(cfg: GatewayConfig) {
     const baseBranch = typeof r.body?.baseBranch === "string" ? r.body.baseBranch : null;
     const preview = r.body?.mergePreview;
     const previewPaths = Array.isArray(preview?.paths) ? preview.paths.map(String) : null;
+    const previewBase = typeof preview?.base === "string" && preview.base && !preview.base.startsWith("#") ? preview.base : targetBase;
     const notes: string[] = [];
-    if (targetBase && baseBranch && baseBranch !== targetBase)
-      notes.push(`⚠ 沙箱基线分支 ${baseBranch} 与 PR 目标分支 ${targetBase} 不同，代理将拒绝推送`);
-    if (preview?.error) notes.push(`⚠ 代理核验合并到 ${targetBase} 未通过：${String(preview.error.message ?? preview.error.code).slice(0, 200)}`);
+    if (badBaseArg) notes.push("⚠ PR 参数 base 不是合法字符串，代理将拒绝执行");
+    if (previewBase && baseBranch && baseBranch !== previewBase) {
+      notes.push(`⚠ 沙箱基线分支 ${baseBranch} 与 PR 目标分支 ${previewBase} 不同，代理将拒绝${tool === "git_merge_pr" ? "合并" : "推送"}`);
+    }
+    if (preview?.error) {
+      const targetLabel = previewBase ?? (validPrNum !== null ? `PR #${validPrNum}` : "目标分支");
+      notes.push(`⚠ 代理核验合并到 ${targetLabel} 未通过：${String(preview.error.message ?? preview.error.code).slice(0, 200)}`);
+    }
     const baseNote = notes.map((n) => `；${n}`).join("");
     return {
       facts: {

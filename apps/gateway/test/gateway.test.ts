@@ -652,6 +652,76 @@ describe("git_merge_pr approval card transparency for GITEE_AUTO_APPROVE_PR (G-M
     expect(list.find((a: any) => a.outboxId === "ob-prev-bad").card.cardData.cardParamMap.checksSummary).toContain("would change .github/workflows/ci.yml");
   });
 
+  it("git_merge_pr card queries ?prNumber= for mergePreview, and non-string base on git_create_pr warns without defaulting to master (G5-M1, G5-S3)", async () => {
+    const seen: string[] = [];
+    const sha = "f".repeat(40);
+    const { post, api } = setup({
+      fetch: (async (input: any) => {
+        const url = new URL(String(input));
+        seen.push(url.pathname + url.search);
+        if (url.pathname.startsWith("/v1/_sandbox/")) {
+          const prNum = url.searchParams.get("prNumber");
+          const preview =
+            prNum === "10"
+              ? { mergePreview: { base: "main", baseSha: "e".repeat(40), paths: ["src/a.ts"] } }
+              : prNum === "11"
+                ? { mergePreview: { base: "#11", error: { code: "BASE_MISMATCH", message: "would change .github/workflows/ci.yml" } } }
+                : {};
+          return new Response(
+            JSON.stringify({ ok: true, changedFiles: ["src/old.ts"], checks: { summary: "ok", rounds: 1 }, baseSha: "d".repeat(40), baseBranch: "main", ...preview }),
+            { status: 200 },
+          );
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }) as typeof fetch,
+    });
+
+    // 1. git_merge_pr with passing preview -> passes ?prNumber=10 and uses simulated-merge paths
+    expect(
+      (
+        await post(
+          "/internal/approvals",
+          { domain: "tech", taskId: "sre-m5", outbox: { id: "ob-m-ok", tool: "git_merge_pr", args: { pr_number: 10, candidateSha: sha }, summary: "merge 10" } },
+          { authorization: `Bearer ${TOKENS.internal}` },
+        )
+      ).status,
+    ).toBe(200);
+    // 2. git_merge_pr with failing preview -> passes ?prNumber=11 and surfaces warning on card
+    expect(
+      (
+        await post(
+          "/internal/approvals",
+          { domain: "tech", taskId: "sre-m5", outbox: { id: "ob-m-bad", tool: "git_merge_pr", args: { pr_number: 11, candidateSha: sha }, summary: "merge 11" } },
+          { authorization: `Bearer ${TOKENS.internal}` },
+        )
+      ).status,
+    ).toBe(200);
+    // 3. git_create_pr with non-string base -> does NOT query ?base=master and warns on card (G5-S3)
+    expect(
+      (
+        await post(
+          "/internal/approvals",
+          { domain: "tech", taskId: "sre-m5", outbox: { id: "ob-bad-base", tool: "git_create_pr", args: { title: "t", branch: "ll/x", base: ["other"], diff: "d", candidateSha: sha }, summary: "pr" } },
+          { authorization: `Bearer ${TOKENS.internal}` },
+        )
+      ).status,
+    ).toBe(200);
+
+    expect(seen).toContain(`/v1/_sandbox/sre-m5/${sha}?prNumber=10`);
+    expect(seen).toContain(`/v1/_sandbox/sre-m5/${sha}?prNumber=11`);
+    expect(seen).toContain(`/v1/_sandbox/sre-m5/${sha}`);
+    expect(seen.some((u) => u.includes("?base=master"))).toBe(false);
+
+    const list = await (await api("/api/approvals?status=PENDING")).json();
+    const okCard = list.find((a: any) => a.outboxId === "ob-m-ok").card.cardData.cardParamMap;
+    const badCard = list.find((a: any) => a.outboxId === "ob-m-bad").card.cardData.cardParamMap;
+    const badBaseCard = list.find((a: any) => a.outboxId === "ob-bad-base").card.cardData.cardParamMap;
+    expect(okCard.affectedPaths).toBe("src/a.ts");
+    expect(badCard.checksSummary).toContain("PR #11");
+    expect(badCard.checksSummary).toContain(".github/workflows/ci.yml");
+    expect(badBaseCard.checksSummary).toContain("base 不是合法字符串");
+  });
+
   it("rejects invalid GITEE_AUTO_APPROVE_PR values in gateway config", async () => {
     const { resolveGatewayEnv } = await import("../src/config.js");
     expect(() => resolveGatewayEnv({ GITEE_AUTO_APPROVE_PR: "yes" })).toThrow(/GITEE_AUTO_APPROVE_PR must be/);

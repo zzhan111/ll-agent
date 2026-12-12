@@ -237,8 +237,8 @@ export function createProxyApp(cfg: ProxyConfig) {
   });
 
   // Gateway-only: the host-verified sandbox result behind an approval card (changed files, checks), never LLM text.
-  // With ?base=<branch> (git_create_pr cards) and a live adapter, also returns the paths a merge into the current
-  // remote base would change, using the same checks the push runs (G4-M1).
+  // With ?base=<branch> (git_create_pr cards) or ?prNumber=<n> (git_merge_pr cards) and a live adapter, also returns
+  // the paths a merge into the current remote base would change, using the same checks push/merge run (G4-M1, G5-M1).
   app.get("/v1/_sandbox/:taskId/:sha", async (c) => {
     if (!tokenEquals(bearer(c), cfg.adminToken)) return err(c, 401, "UNAUTHENTICATED", "admin token required");
     const taskId = c.req.param("taskId");
@@ -249,14 +249,43 @@ export function createProxyApp(cfg: ProxyConfig) {
       return c.json({ ok: false, error: { code: "NOT_FOUND", message: "no finished sandbox job for this task and sha" }, giteeAutoApprovePr }, 404);
     }
     const base = c.req.query("base");
+    const rawPr = c.req.query("prNumber");
     let mergePreview: { base: string; baseSha: string; paths: string[] } | { base: string; error: { code: string; message: string } } | undefined;
-    if (base && cfg.gitee?.previewCandidate) {
-      try {
-        mergePreview = await cfg.gitee.previewCandidate({ candidateSha, base, taskId, token: vault.get("GIT_TOKEN"), world: cfg.db });
-      } catch (e) {
-        if (!(e instanceof ToolError)) throw e;
-        if (e.status >= 500) return err(c, e.status as any, e.code, e.message);
-        mergePreview = { base, error: { code: e.code, message: e.message } };
+    if ((base || rawPr) && cfg.gitee?.previewCandidate) {
+      if (rawPr !== undefined) {
+        if (!/^[1-9]\d*$/.test(rawPr) || !Number.isSafeInteger(Number(rawPr))) {
+          mergePreview = { base: `#${rawPr}`, error: { code: "BAD_ARGS", message: `invalid prNumber: ${JSON.stringify(rawPr)}` } };
+        } else {
+          try {
+            mergePreview = await cfg.gitee.previewCandidate({
+              candidateSha,
+              prNumber: Number(rawPr),
+              taskId,
+              token: vault.get("GIT_TOKEN"),
+              world: cfg.db,
+              timeoutMs: 8_000,
+            });
+          } catch (e) {
+            if (!(e instanceof ToolError)) throw e;
+            if (e.status >= 500) return err(c, e.status as any, e.code, e.message);
+            mergePreview = { base: `#${rawPr}`, error: { code: e.code, message: e.message } };
+          }
+        }
+      } else if (base) {
+        try {
+          mergePreview = await cfg.gitee.previewCandidate({
+            candidateSha,
+            base,
+            taskId,
+            token: vault.get("GIT_TOKEN"),
+            world: cfg.db,
+            timeoutMs: 8_000,
+          });
+        } catch (e) {
+          if (!(e instanceof ToolError)) throw e;
+          if (e.status >= 500) return err(c, e.status as any, e.code, e.message);
+          mergePreview = { base, error: { code: e.code, message: e.message } };
+        }
       }
     }
     return c.json({ ok: true, ...ev, ...(mergePreview ? { mergePreview } : {}), giteeAutoApprovePr });

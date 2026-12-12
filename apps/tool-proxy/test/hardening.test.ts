@@ -809,14 +809,24 @@ describe("startup config fails closed (B7)", () => {
     [{ PROXY_DOMAIN: "tech", GITEE_ALLOWED_BRANCH_PREFIXES: "./" }, /invalid/],
     [{ PROXY_DOMAIN: "tech", GITEE_ALLOWED_BRANCH_PREFIXES: "ll//.a/" }, /invalid/],
     [{ PROXY_DOMAIN: "tech", GITEE_ALLOWED_BRANCH_PREFIXES: "ll/a.lock/" }, /invalid/],
+    [{ PROXY_DOMAIN: "tech", SANDBOX_ALLOWED_BASE_BRANCHES: "master," }, /SANDBOX_ALLOWED_BASE_BRANCHES entry invalid/],
+    [{ PROXY_DOMAIN: "tech", SANDBOX_ALLOWED_BASE_BRANCHES: "release/**" }, /SANDBOX_ALLOWED_BASE_BRANCHES entry invalid/],
+    [{ PROXY_DOMAIN: "tech", SANDBOX_ALLOWED_BASE_BRANCHES: "ll/.hidden/*" }, /SANDBOX_ALLOWED_BASE_BRANCHES entry invalid/],
+    [{ PROXY_DOMAIN: "tech", SANDBOX_ALLOWED_BASE_BRANCHES: "-bad" }, /SANDBOX_ALLOWED_BASE_BRANCHES entry invalid/],
   ])("%j refuses to start", (env, msg) => {
     expect(() => resolveProxyEnv(env)).toThrow(msg);
   });
 
-  it("GITEE_AUTO_APPROVE_PR defaults to disabled and only enables when explicitly set", () => {
+  it("GITEE_AUTO_APPROVE_PR defaults to disabled and only enables when explicitly set; SANDBOX_ALLOWED_BASE_BRANCHES parses exact and prefix/* patterns", () => {
     expect(resolveProxyEnv({ PROXY_DOMAIN: "tech" }).giteeAutoApprovePr).toBe(false);
     expect(resolveProxyEnv({ PROXY_DOMAIN: "tech", GITEE_AUTO_APPROVE_PR: "disabled" }).giteeAutoApprovePr).toBe(false);
     expect(resolveProxyEnv({ PROXY_DOMAIN: "tech", GITEE_AUTO_APPROVE_PR: "enabled" }).giteeAutoApprovePr).toBe(true);
+    expect(resolveProxyEnv({ PROXY_DOMAIN: "tech" }).sandboxAllowedBaseBranches).toEqual([]);
+    expect(resolveProxyEnv({ PROXY_DOMAIN: "tech", SANDBOX_ALLOWED_BASE_BRANCHES: "master, main, release/*" }).sandboxAllowedBaseBranches).toEqual([
+      "master",
+      "main",
+      "release/*",
+    ]);
   });
 
   it("a live integration gets no mock secret; fixture ones still do", () => {
@@ -1123,10 +1133,11 @@ describe("Gitee live e2e fixes & agy review hardening (G-B1..G-S4)", () => {
     expect(() => createLiveGiteeAdapter({ owner: "acme", repo: "shop", allowedBranchPrefixes: ["ll/.bad/"] })).toThrow(/unsafe branch prefix/);
     expect(() => createLiveGiteeAdapter({ owner: "acme", repo: "shop", allowedBranchPrefixes: ["ll/a.lock/"] })).toThrow(/unsafe branch prefix/);
 
-    // G-M1: secret/b64 straddling the 300-char boundary is scrubbed BEFORE truncation, and late `! [rejected]` after 300 chars still classifies as 409
+    // G-M1 & G5-S2: secret/b64 straddling the 300-char boundary is scrubbed BEFORE truncation, and porcelain
+    // rejection reason stays at the tail of the summary even after a long `remote:` banner.
     const secret = "pat_never+leak/987654";
     const b64 = Buffer.from(`oauth2:${secret}`, "utf8").toString("base64");
-    const longBanner = "remote: " + "x".repeat(288) + secret + " " + b64 + "\n! [rejected] ll/leak -> ll/leak (non-fast-forward)\n";
+    const longBanner = "remote: " + "x".repeat(320) + secret + " " + b64 + "\nerror: failed to push some refs\n";
     const seenArgs: string[][] = [];
     const giteeLongErr = createLiveGiteeAdapter({
       owner: "acme",
@@ -1140,7 +1151,7 @@ describe("Gitee live e2e fixes & agy review hardening (G-B1..G-S4)", () => {
         if (args.includes("merge-base")) return { code: 0, stdout: "", stderr: "", raw: Buffer.alloc(0), timedOut: false };
         return {
           code: 1,
-          stdout: `To https://gitee.com/acme/shop.git\n!\t${sb.candidateSha}:refs/heads/ll/leak\t[rejected] (non-fast-forward)\nDone\n`,
+          stdout: `To https://gitee.com/acme/shop.git\n!\t${sb.candidateSha}:refs/heads/ll/leak\t[remote rejected] (pre-receive hook declined)\nDone\n`,
           stderr: longBanner,
           raw: Buffer.alloc(0),
           timedOut: false,
@@ -1162,11 +1173,56 @@ describe("Gitee live e2e fixes & agy review hardening (G-B1..G-S4)", () => {
       })
       .catch((e) => e);
     expect(longErr).toMatchObject({ code: "GIT_PUSH_REJECTED", status: 409, keepIntent: false });
+    expect(longErr.message).toContain("[remote rejected] (pre-receive hook declined)");
     expect(longErr.message).not.toContain(secret.slice(0, 12));
     expect(longErr.message).not.toContain(b64.slice(0, 12));
     expect(seenArgs.flat().join(" ")).not.toContain(secret);
     expect(seenArgs.flat().join(" ")).not.toContain(b64);
     expect(seenArgs.some((a) => a.includes("push") && a.includes("--porcelain"))).toBe(true);
+
+    // G5-S4: pre-write read-only ls-remote 502/504 releases external_intents (zero remote write occurred),
+    // whereas write-stage git push 502 keeps external_intents.
+    for (const [label, lsRes, wantStatus] of [
+      ["ls-502", { code: 128, stdout: "", stderr: "fatal: network error", raw: Buffer.alloc(0), timedOut: false }, 502],
+      ["ls-504", { code: 124, stdout: "", stderr: "", raw: Buffer.alloc(0), timedOut: true }, 504],
+    ] as const) {
+      const gPreFail = createLiveGiteeAdapter({
+        owner: "acme",
+        repo: "shop",
+        repoRoot: local,
+        remoteUrl: "https://gitee.com/acme/shop.git",
+        exec: async (_cmd, args) => {
+          if (args.includes("rev-parse")) return { code: 0, stdout: `${args[args.length - 1]!.replace("^{commit}", "")}\n`, stderr: "", raw: Buffer.alloc(0), timedOut: false };
+          if (args.includes("ls-remote")) return lsRes;
+          return { code: 0, stdout: "", stderr: "", raw: Buffer.alloc(0), timedOut: false };
+        },
+        fetch: (async () => new Response("{}", { status: 201 })) as typeof fetch,
+      });
+      const preApp = createProxyApp({ domain: "tech", db, approvalSecret: SECRET, callers: { tok: { name: "host-tech" } }, gitee: gPreFail });
+      const preArgs = { title: "pre", branch: "ll/pre", base: "main", diff: "d", candidateSha: sb.candidateSha };
+      const key = `k-${label}`;
+      const rPre = await preApp.request("/v1/tools/git_create_pr", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: "Bearer tok",
+          "x-task-id": input.taskId,
+          "idempotency-key": key,
+          "x-outbox-id": `ob-${key}`,
+          "x-approval-proof": approvalProof(SECRET, {
+            domain: "tech",
+            taskId: input.taskId,
+            outboxId: `ob-${key}`,
+            tool: "git_create_pr",
+            args: preArgs,
+            artifactHash: sb.candidateSha,
+          }),
+        },
+        body: JSON.stringify({ args: preArgs }),
+      });
+      expect(rPre.status).toBe(wantStatus);
+      expect(db.beginExternal(key, 0).kind).toBe("fresh");
+    }
 
     // G3-M2: only a porcelain `!` line for the target ref (clean exit 1, `Done`, no updates, no fatal) releases the intent.
     const pushOutcome = async (branch: string, stdout: string, stderr: string, code = 1) => {
@@ -1277,34 +1333,47 @@ describe("Gitee live e2e fixes & agy review hardening (G-B1..G-S4)", () => {
       await expect(runSync(`sre-bad-short-${idx}`, badBase)).rejects.toMatchObject({ code: "BAD_ARGS", status: 400 });
     }
 
-    // G3-S2: hex-looking branch names are allowed unless they abbreviate an existing commit
+    // G5-M2: 4..6-char hex branch names (2026, cafe) remain allowed when unrestricted, whereas >=7-char hex names
+    // (including 8-char release dates or remote tag/PR abbreviated SHAs) are unconditionally rejected BEFORE fetch.
     git(other, ["push", "origin", "origin/main:refs/heads/2026"]);
     git(other, ["push", "origin", "origin/main:refs/heads/cafe"]);
+    git(other, ["push", "origin", "origin/main:refs/heads/20261211"]);
+    git(other, ["push", "origin", "origin/main:refs/heads/release/v1"]);
     for (const name of ["2026", "cafe"]) {
       const r = await runSync(`sre-sync-hex-${name}`, name);
       expect(r.baseSha).toBe(upstreamSha);
     }
     const abbrev = upstreamSha.slice(0, 8);
     git(other, ["push", "origin", `origin/main:refs/heads/${abbrev}`]);
-    await expect(runSync("sre-bad-abbrev", abbrev)).rejects.toMatchObject({ code: "BAD_ARGS", status: 400 });
-
-    // G4-M3: when git cannot answer the disambiguation (error or timeout), a hex-looking base_ref is refused, not trusted
-    for (const [label, result, status] of [
-      ["error", { code: 128, stdout: "", stderr: "fatal: boom", raw: Buffer.alloc(0), timedOut: false }, 502],
-      ["timeout", { code: 124, stdout: "", stderr: "", raw: Buffer.alloc(0), timedOut: true }, 504],
+    for (const [idx, hex7Plus] of [
+      ["abbrev-8", abbrev],
+      ["hex-7", "abcdef1"],
+      ["date-8", "20261211"],
     ] as const) {
-      const { exec: dk } = fakeDocker(() => {});
-      const e = await new SandboxRunner({
+      await expect(runSync(`sre-bad-hex-${idx}`, hex7Plus)).rejects.toMatchObject({ code: "BAD_ARGS", status: 400 });
+    }
+
+    // G5-M2: SANDBOX_ALLOWED_BASE_BRANCHES restricts base_ref (both explicit and checked-out default) before remote fetch
+    const runAllowlisted = (idemKey: string, baseRef: string | undefined, allowedBaseBranches: string[]) => {
+      const { exec: dk } = fakeDocker((ws) => writeFileSync(join(ws, "src/a.ts"), `export const a = ${JSON.stringify(idemKey)};\n`));
+      return new SandboxRunner({
         db: new ProxyDb(":memory:"),
         log: () => {},
         driver: createDockerSandboxDriver({
-          image: "sb:1", repoRoot: local, scratchDir: tmp("sb-scratch-"),
+          image: "sb:1",
+          repoRoot: local,
+          scratchDir: tmp("sb-scratch-"),
+          exec: dk,
+          allowedBaseBranches,
           remoteSync: { remoteUrl: bare, getToken: () => "tok-sync" },
-          exec: async (cmd, args, o) => (cmd === "git" && args.some((a) => a.startsWith("--disambiguate=")) ? result : dk(cmd, args, o)),
         }),
-      }).runBlueprint({ ...input, idemKey: `sre-dis-${label}`, baseRef: "cafe" }).catch((x) => x);
-      expect(e).toMatchObject({ status });
-    }
+      }).runBlueprint({ ...input, idemKey, baseRef });
+    };
+    await expect(runAllowlisted("sre-allow-main", "main", ["main", "release/*"])).resolves.toMatchObject({ baseBranch: "main", baseSha: upstreamSha });
+    await expect(runAllowlisted("sre-allow-rel", "release/v1", ["main", "release/*"])).resolves.toMatchObject({ baseBranch: "release/v1", baseSha: upstreamSha });
+    await expect(runAllowlisted("sre-allow-default", undefined, ["main", "release/*"])).resolves.toMatchObject({ baseBranch: "main", baseSha: upstreamSha });
+    await expect(runAllowlisted("sre-deny-cafe", "cafe", ["main", "release/*"])).rejects.toMatchObject({ code: "BASE_BRANCH_NOT_ALLOWED", status: 403 });
+    await expect(runAllowlisted("sre-deny-default", undefined, ["release/*"])).rejects.toMatchObject({ code: "BASE_BRANCH_NOT_ALLOWED", status: 403 });
 
     // G-B3 & G2-M1: HEAD, 4-char/10-char/40-char SHAs, local tag, origin/main, refs/heads/main, and missing remote branch are all refused with 400
     for (const [idx, badBase] of [
@@ -1724,4 +1793,208 @@ describe("Gitee live e2e fixes & agy review hardening (G-B1..G-S4)", () => {
     expect(rMeta404.status).toBe(404);
     expect(await rMeta404.json()).toMatchObject({ ok: false, giteeAutoApprovePr: true });
   });
+
+  it("git_merge_pr & /v1/_sandbox?prNumber= enforce verifyCandidate (rename-following, retargeting, conflicts, isolated merge-tree) (G5-M1, G5-S1, G5-S4)", async () => {
+    const { bare, local } = bareAndClone();
+    const db = new ProxyDb(":memory:");
+    const helper = Array.from({ length: 30 }, (_, i) => `step_${i}: echo ${i}`).join("\n") + "\n";
+
+    // Prepare B0 on main with src/ci-helper.yml and src/helpers/keep.yml (directory rename target)
+    mkdirSync(join(local, "src/helpers"), { recursive: true });
+    writeFileSync(join(local, "src/ci-helper.yml"), helper);
+    writeFileSync(join(local, "src/helpers/keep.yml"), "k: 1\n");
+    git(local, ["add", "-A"]);
+    git(local, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "add helper"]);
+    git(local, ["push", "-q", bare, "main"]);
+
+    // Separate clone simulates another developer pushing to bare while local doesn't have the new commits yet
+    // (genuinely exercising `fetch --no-write-fetch-head` in verifyCandidate).
+    const other = tmp("other-merge-");
+    execFileSync("git", ["clone", bare, other]);
+
+    const runOn = async (key: string, baseRef: string, act: (ws: string) => void) => {
+      const { exec } = fakeDocker(act);
+      return new SandboxRunner({
+        db,
+        log: () => {},
+        driver: createDockerSandboxDriver({
+          image: "sb:1",
+          repoRoot: local,
+          scratchDir: tmp("sb-scratch-"),
+          exec,
+          remoteSync: { remoteUrl: bare, getToken: () => "tok-sync" },
+        }),
+      }).runBlueprint({ ...input, idemKey: key, baseRef });
+    };
+
+    // 1. Build candidates at B0 on main:
+    //    - sbRename edits src/ci-helper.yml
+    //    - sbDir adds src/helpers/new.yml
+    //    - sbBenign edits src/a.ts (safe across unrelated renames)
+    //    - sbConflict edits src/a.ts (will conflict later)
+    const sbRename = await runOn("sre-1:m-rename", "main", (ws) => writeFileSync(join(ws, "src/ci-helper.yml"), helper + "evil: sh\n"));
+    const sbDir = await runOn("sre-1:m-dir", "main", (ws) => writeFileSync(join(ws, "src/helpers/new.yml"), "evil: true\n"));
+    const sbBenign = await runOn("sre-1:m-benign", "main", (ws) => writeFileSync(join(ws, "src/a.ts"), "export const a = 42;\n"));
+    const sbConflict = await runOn("sre-1:m-conflict", "main", (ws) => writeFileSync(join(ws, "src/a.ts"), "export const a = 999;\n"));
+
+    // Also build a candidate on a side branch (to test PR retargeting to main at merge time)
+    git(other, ["checkout", "-qb", "side"]);
+    writeFileSync(join(other, "src/side.ts"), "export const s = 1;\n");
+    git(other, ["add", "-A"]);
+    git(other, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "side"]);
+    git(other, ["push", "-q", "origin", "side"]);
+    git(other, ["checkout", "-q", "main"]);
+    const sbSide = await runOn("sre-1:m-side", "side", (ws) => writeFileSync(join(ws, "src/a.ts"), "export const a = 7;\n"));
+
+    // 2. Advance main on bare via `other`: rename src/ci-helper.yml -> .github/workflows/ci.yml and move src/helpers/ -> .github/workflows/helpers/
+    mkdirSync(join(other, ".github/workflows"), { recursive: true });
+    git(other, ["mv", "src/ci-helper.yml", ".github/workflows/ci.yml"]);
+    git(other, ["mv", "src/helpers", ".github/workflows/helpers"]);
+    git(other, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "move to workflows"]);
+    git(other, ["push", "-q", "origin", "main"]);
+    const mainB1 = git(bare, ["rev-parse", "main"]);
+
+    // Poison local .git/config with merge.directoryRenames=false & merge.renames=false to verify G5-S1 overrides them!
+    git(local, ["config", "merge.renames", "false"]);
+    git(local, ["config", "merge.directoryRenames", "false"]);
+
+    const mergeTreeCalls: { args: string[]; env?: Record<string, string> }[] = [];
+    const prs = new Map<number, any>([
+      [10, { number: 10, state: "open", head: { sha: sbRename.candidateSha }, base: { ref: "main" } }],
+      [11, { number: 11, state: "open", head: { sha: sbSide.candidateSha }, base: { ref: "main" } }], // retargeted side -> main
+      [12, { number: 12, state: "open", head: { sha: sbBenign.candidateSha }, base: { ref: "main" } }],
+      [13, { number: 13, state: "open", head: { sha: sbDir.candidateSha }, base: { ref: "main" } }],
+      [14, { number: 14, state: "open", head: { sha: sbBenign.candidateSha }, base: {} }], // missing base.ref
+      [15, { number: 15, state: "open", head: { sha: sbConflict.candidateSha }, base: { ref: "main" } }],
+    ]);
+    let mergeCalls = 0;
+    let failGet502 = false;
+    const gitee = createLiveGiteeAdapter({
+      owner: "acme",
+      repo: "shop",
+      repoRoot: local,
+      remoteUrl: bare,
+      exec: async (cmd, args, o) => {
+        if (cmd === "git" && args.includes("merge-tree")) mergeTreeCalls.push({ args, env: o?.env });
+        return defaultExec(cmd, args, o);
+      },
+      fetch: (async (url: any, init: any) => {
+        const method = (init?.method ?? "GET").toUpperCase();
+        const m = String(url).match(/\/pulls\/(\d+)(\/merge|\/review|\/test)?$/);
+        if (m) {
+          const n = Number(m[1]);
+          const sub = m[2] ?? "";
+          if (method === "GET" && !sub) {
+            if (failGet502) return new Response(JSON.stringify({ message: "upstream 502" }), { status: 502 });
+            const p = prs.get(n);
+            return p ? new Response(JSON.stringify(p), { status: 200 }) : new Response("not found", { status: 404 });
+          }
+          if (method === "PUT" && sub === "/merge") {
+            mergeCalls++;
+            return new Response(JSON.stringify({ merged: true }), { status: 200 });
+          }
+          if (method === "POST" && (sub === "/review" || sub === "/test")) {
+            return new Response(null, { status: 204 });
+          }
+        }
+        return new Response("not found", { status: 404 });
+      }) as typeof fetch,
+    });
+    const app = createProxyApp({
+      domain: "tech",
+      db,
+      approvalSecret: SECRET,
+      adminToken: "adm",
+      callers: { tok: { name: "host-tech" } },
+      gitee,
+    });
+
+    const callMerge = (key: string, prNumber: number, candidateSha: string) => {
+      const args = { pr_number: prNumber, candidateSha };
+      return app.request("/v1/tools/git_merge_pr", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: "Bearer tok",
+          "x-task-id": input.taskId,
+          "idempotency-key": key,
+          "x-outbox-id": `ob-${key}`,
+          "x-approval-proof": approvalProof(SECRET, {
+            domain: "tech",
+            taskId: input.taskId,
+            outboxId: `ob-${key}`,
+            tool: "git_merge_pr",
+            args,
+            artifactHash: candidateSha,
+          }),
+        },
+        body: JSON.stringify({ args }),
+      });
+    };
+
+    // Real HTTP GET /v1/_sandbox/:taskId/:sha?prNumber=10 catches rename-following into .github/workflows/ci.yml
+    const prevRename = await app.request(`/v1/_sandbox/${input.taskId}/${sbRename.candidateSha}?prNumber=10`, {
+      headers: { authorization: "Bearer adm" },
+    });
+    expect(prevRename.status).toBe(200);
+    const prevRenameBody = await prevRename.json();
+    expect(prevRenameBody.mergePreview.error.code).toBe("BASE_MISMATCH");
+    expect(prevRenameBody.mergePreview.error.message).toContain(".github/workflows/ci.yml");
+
+    // G5-S1: verify merge-tree was invoked with isolated gitconfig and explicit rename/directoryRenames flags
+    expect(mergeTreeCalls.length).toBeGreaterThan(0);
+    expect(mergeTreeCalls[0]!.args).toContain("merge.renames=true");
+    expect(mergeTreeCalls[0]!.args).toContain("merge.directoryRenames=conflict");
+    expect(mergeTreeCalls[0]!.env?.GIT_CONFIG_NOSYSTEM).toBe("1");
+    expect(mergeTreeCalls[0]!.env?.GIT_CONFIG_GLOBAL).toBeTruthy();
+
+    // Real HTTP GET /v1/_sandbox?prNumber=12 returns simulated merge paths for benign advance
+    const prevBenign = await app.request(`/v1/_sandbox/${input.taskId}/${sbBenign.candidateSha}?prNumber=12`, {
+      headers: { authorization: "Bearer adm" },
+    });
+    expect(prevBenign.status).toBe(200);
+    expect((await prevBenign.json()).mergePreview).toEqual({ base: "main", baseSha: mainB1, paths: ["src/a.ts"] });
+
+    // G5-M1: git_merge_pr blocks rename-following (PR #10), directory rename (PR #13), retargeting (PR #11), and missing base.ref (PR #14) without calling PUT /merge
+    const rRename = await callMerge("k-m-rename", 10, sbRename.candidateSha);
+    expect(rRename.status).toBe(403);
+    expect((await rRename.json()).error.code).toBe("BASE_MISMATCH");
+    expect(db.beginExternal("k-m-rename", 0).kind).toBe("fresh");
+
+    const rDir = await callMerge("k-m-dir", 13, sbDir.candidateSha);
+    expect([403, 409]).toContain(rDir.status);
+    expect((await rDir.json()).error.code).toBe("BASE_MISMATCH");
+
+    const rRetarget = await callMerge("k-m-retarget", 11, sbSide.candidateSha);
+    expect(rRetarget.status).toBe(403);
+    expect((await rRetarget.json()).error.code).toBe("BASE_MISMATCH");
+
+    const rMissingBase = await callMerge("k-m-nobase", 14, sbBenign.candidateSha);
+    expect(rMissingBase.status).toBe(403);
+    expect((await rMissingBase.json()).error.code).toBe("BASE_MISMATCH");
+    expect(mergeCalls).toBe(0);
+
+    // G5-S4: pre-write GET /pulls/12 502 releases external_intents (zero write occurred)
+    failGet502 = true;
+    const rGet502 = await callMerge("k-m-get502", 12, sbBenign.candidateSha);
+    expect(rGet502.status).toBe(502);
+    expect(db.beginExternal("k-m-get502", 0).kind).toBe("fresh");
+    failGet502 = false;
+
+    // Benign advance merges cleanly
+    const rOk = await callMerge("k-m-ok", 12, sbBenign.candidateSha);
+    expect(rOk.status).toBe(200);
+    expect(mergeCalls).toBe(1);
+
+    // Merge conflict on main (advance src/a.ts differently in other) -> 409 BASE_MISMATCH, no PUT /merge, releases intent
+    writeFileSync(join(other, "src/a.ts"), "export const a = -1;\n");
+    git(other, ["add", "-A"]);
+    git(other, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "conflict on a.ts"]);
+    git(other, ["push", "-q", "origin", "main"]);
+    const rConflict = await callMerge("k-m-conflict", 15, sbConflict.candidateSha);
+    expect(rConflict.status).toBe(409);
+    expect((await rConflict.json()).error.code).toBe("BASE_MISMATCH");
+    expect(db.beginExternal("k-m-conflict", 0).kind).toBe("fresh");
+    expect(mergeCalls).toBe(1);
+  }, 30_000);
 });
