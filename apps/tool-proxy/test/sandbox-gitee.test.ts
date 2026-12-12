@@ -178,7 +178,9 @@ describe("tech sandbox security & isolation (T16, T17, T18)", () => {
 describe("Gitee live adapter & anti-TOCTOU merge gate (T19)", () => {
   it("lists, creates, and merges PR; rejects merge with 409 HEAD_SHA_MISMATCH if head changed after approval", async () => {
     const db = new ProxyDb(":memory:");
-    let currentHeadSha = "sha-approved-111";
+    const approvedSha = "1".repeat(40);
+    const tamperedSha = "9".repeat(40);
+    let currentHeadSha = approvedSha;
     const requests: string[] = [];
     const gitee = createLiveGiteeAdapter({
       owner: "acme",
@@ -188,7 +190,7 @@ describe("Gitee live adapter & anti-TOCTOU merge gate (T19)", () => {
         const method = (init?.method ?? "GET").toUpperCase();
         requests.push(`${method} ${url}`);
         if (method === "GET" && String(url).includes("/pulls?")) {
-          return new Response(JSON.stringify([{ number: 12, title: "fix", html_url: "https://gitee.internal/acme/shop/pulls/12", head: { ref: "fix/1", sha: currentHeadSha } }]), { status: 200 });
+          return new Response(JSON.stringify([{ number: 12, title: "fix", html_url: "https://gitee.internal/acme/shop/pulls/12", head: { ref: "ll/fix-1", sha: currentHeadSha } }]), { status: 200 });
         }
         if (method === "POST" && String(url).endsWith("/pulls")) {
           return new Response(JSON.stringify({ number: 12, html_url: "https://gitee.internal/acme/shop/pulls/12", head: { sha: currentHeadSha } }), { status: 201 });
@@ -212,9 +214,9 @@ describe("Gitee live adapter & anti-TOCTOU merge gate (T19)", () => {
     });
 
     // 1. Create PR with valid approval proof
-    const createArgs = { title: "fix npe", branch: "fix/1", diff: "--- a\n+++ b", candidateSha: "sha-approved-111" };
+    const createArgs = { title: "fix npe", branch: "ll/fix-1", diff: "--- a\n+++ b", candidateSha: approvedSha };
     const pCreate = approvalProof(SECRET, {
-      domain: "tech", taskId: "sre-1", outboxId: "ob-c", tool: "git_create_pr", args: createArgs, artifactHash: "sha-approved-111",
+      domain: "tech", taskId: "sre-1", outboxId: "ob-c", tool: "git_create_pr", args: createArgs, artifactHash: approvedSha,
     });
     const rCreate = await app.request("/v1/tools/git_create_pr", {
       method: "POST",
@@ -232,10 +234,10 @@ describe("Gitee live adapter & anti-TOCTOU merge gate (T19)", () => {
     expect((await rCreate.json()).result.number).toBe(12);
 
     // 2. Simulate branch tamper after approval -> HEAD_SHA_MISMATCH (409)
-    currentHeadSha = "sha-tampered-999";
-    const mergeArgs = { pr_number: 12, candidateSha: "sha-approved-111" };
+    currentHeadSha = tamperedSha;
+    const mergeArgs = { pr_number: 12, candidateSha: approvedSha };
     const pMerge = approvalProof(SECRET, {
-      domain: "tech", taskId: "sre-1", outboxId: "ob-m1", tool: "git_merge_pr", args: mergeArgs, artifactHash: "sha-approved-111",
+      domain: "tech", taskId: "sre-1", outboxId: "ob-m1", tool: "git_merge_pr", args: mergeArgs, artifactHash: approvedSha,
     });
     const rMismatch = await app.request("/v1/tools/git_merge_pr", {
       method: "POST",
@@ -253,7 +255,7 @@ describe("Gitee live adapter & anti-TOCTOU merge gate (T19)", () => {
     expect((await rMismatch.json()).error.code).toBe("HEAD_SHA_MISMATCH");
 
     // 3. Matching head SHA merges cleanly
-    currentHeadSha = "sha-approved-111";
+    currentHeadSha = approvedSha;
     const rOk = await app.request("/v1/tools/git_merge_pr", {
       method: "POST",
       headers: {
@@ -267,7 +269,7 @@ describe("Gitee live adapter & anti-TOCTOU merge gate (T19)", () => {
       body: JSON.stringify({ args: mergeArgs }),
     });
     expect(rOk.status).toBe(200);
-    expect((await rOk.json()).result).toEqual({ merged: true, prNumber: 12, candidateSha: "sha-approved-111" });
+    expect((await rOk.json()).result).toEqual({ merged: true, prNumber: 12, candidateSha: approvedSha });
     expect(requests).toContain("PUT https://gitee.internal/api/v5/repos/acme/shop/pulls/12/merge");
   });
 });

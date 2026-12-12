@@ -7,7 +7,7 @@ node scripts/init-intranet-env.mjs
 ```
 该脚本自动生成强随机密钥及经 HKDF 域隔离派生的 `HOST_TOKEN_TECH` / `HOST_TOKEN_FINANCE`（写入 `.env`，权限 `600`）。`.env` 已被 `.dockerignore` 与 `.gitignore` 排除；若两者任一未排除 `.env`，脚本拒绝写入，避免密钥被 `COPY . .` 打进镜像。
 
-> **联调状态**：钉钉（`DINGTALK_MODE=live`、`FINANCE_DINGTALK_MODE=live`）和 Gitee（`GITEE_MODE=live`）的 live 适配器尚未在真实钉钉企业、真实 Gitee 仓库上联调过，字段解析按文档并做了容错。默认保持 `fixture`；按 [WINDOWS_E2E.md](./WINDOWS_E2E.md) B 段联调通过之前，不要接入真实业务群和生产代码仓库。docker 沙箱已在真实 Docker daemon（Linux）上跑通 `scripts/e2e-docker.mjs`。
+> **联调状态**：docker 沙箱（Linux 与 Windows Docker Desktop）及 Gitee live（`GITEE_MODE=live`，含候选提交推送、PR 创建/重复回填、审查/测试与合并、防 TOCTOU）均已在真实仓库跑通。钉钉 live（`DINGTALK_MODE=live`、`FINANCE_DINGTALK_MODE=live`）尚未在真实钉钉企业上联调过，默认保持 `fixture`；按 [WINDOWS_E2E.md](./WINDOWS_E2E.md) B 段联调通过之前，不要接入真实业务群。
 
 > **试点边界与延期前提**：当前只适合单机、小范围可信管理员内网试点。控制台的 memory/resume 等非审批写操作尚未按域隔离，也没有短期会话与即时吊销；向多部门操作员开放或跨非 TLS 内网访问之前必须补齐。钉钉 live 接入真实审批群之前，必须把卡片中的宿主核验结果（改动文件、候选提交）与沙箱自报检查结果分别标注，并补齐缺少 candidateSha 时的提醒；目前「proxy 记录」不代表检查由宿主独立执行。
 
@@ -32,10 +32,29 @@ node scripts/init-intranet-env.mjs
 
 ## 3. 技术域：Gitee + 无密钥隔离沙箱 + 内网模型网关
 1. 在 `.env` 填入：
-   - `GITEE_MODE=live`、`GITEE_OWNER`、`GITEE_REPO`、`GIT_TOKEN`（仅注入 `proxy-tech`）
+   - `GITEE_MODE=live`、`GITEE_OWNER`、`GITEE_REPO`、`GIT_TOKEN`（仅注入 `proxy-tech`）；可选 `GITEE_GIT_URL`（自建/私有 Gitee 克隆地址，默认按 `GITEE_API_BASE` 推导 `https://<host>/<owner>/<repo>.git`）与 `GITEE_GIT_USERNAME`（HTTP Basic 用户名，默认 `oauth2`，与 `GIT_TOKEN` 配对，不要填 `x-access-token`）
    - `LLM_MODE=openai`、`LLM_UPSTREAM=http://<内网模型网关>/v1`、`LLM_API_KEY`、`LLM_MODEL=qwen-max`。host 容器只在内部网络上，只能经 `llm-relay-tech` / `llm-relay-finance` 访问推理接口（`/chat/completions`、`/completions`、`/embeddings`、`/models`），API key 由 relay 注入，host 进程拿不到
-2. 合并 PR 前 `proxy-tech` 强制向 Gitee 拉取最新 head SHA，若与审批通过时的 `candidateSha` 不一致则以 `409 HEAD_SHA_MISMATCH` 硬拦截。
-3. **Gitee 仓库必须开启分支保护**（必做）：校验 head SHA 与调用 merge 是两次 API 请求，中间仍有很短的时间窗（TOCTOU）。请在 Gitee 仓库「管理 → 保护分支」中对目标分支（如 `master`）开启保护：禁止强推、只允许通过 PR 合并、PR 至少需要 1 人评审；并对 PR 源分支（`ll/*` 等）限制只有 `GIT_TOKEN` 所属的机器人账号可推送，避免他人在审批与合并之间往 PR 分支追加提交。
+2. 候选提交同步、PR 创建与合并门禁：
+   - 每次在 `GITEE_MODE=live` + Docker 沙箱模式运行前，`proxy-tech` 先向 Gitee 执行 `git fetch --prune --no-tags --no-recurse-submodules` 更新 `refs/remotes/origin/*`（不改动宿主机工作区）。此模式下 `base_ref` 只接受明确的裸分支名（省略时取本地检出分支名，拒绝 `HEAD`、`>=7` 位纯十六进制 SHA、本地/远端 tag 同名以及 `refs/`/`origin/`/`tags/`/`heads/`/`remotes/` 前缀），并严格解析为 `refs/remotes/origin/<branch>`，防止被远端同名分支劫持 `baseSha`。多成员或生产仓库推荐设置可选白名单 `SANDBOX_ALLOWED_BASE_BRANCHES`（逗号分隔，支持精确分支名与 `prefix/*` 如 `master,main,release/*`；留空不限制），将免审批沙箱检出范围收紧到受信任基线分支。
+   - `git_create_pr` 只允许带白名单前缀（默认 `ll/`，可用 `GITEE_ALLOWED_BRANCH_PREFIXES` 配置且禁止空前缀）的分支名，拒绝主干及保护分支（`master`/`main`/`HEAD`/`develop`/`dev`）；推前校验 `candidateSha` 为完整 40/64 位小写 SHA、来自本任务已完成的 `sandbox_jobs` 记录、且沙箱基线分支与目标 `base` 一致，并用 `git merge-tree --write-tree` 模拟合并到目标 `base` 远端最新提交（显式启用重命名与目录重命名检测，拦截合并期间重命名绕过受保护路径），再以非强推方式 `git push --porcelain --no-follow-tags` 到 `refs/heads/<branch>`。令牌通过 `GIT_CONFIG_*` 环境变量注入（屏蔽全局/系统 gitconfig 及 URL 作用域 `credential.<url>.helper`，禁用 `core.askPass` 与 GCM 弹窗），不出现在 URL、命令行参数或错误日志中；仅在确定零写入的推前只读校验失败或 porcelain 目标 ref 明确拒推时释放 `external_intents`，传输中断或推送后建 PR 失败均保留为 `OUTCOME_UNKNOWN`。
+   - 若 Gitee 明确返回重复 PR 错误（400/422），proxy 查询打开的 PR 并严格核对同仓库归属（`head.repo`、`head.label`）、`head.ref`、`base.ref`、`state=open`、`head.sha === candidateSha` 及结果唯一后才回填；外部 fork、SHA 不符或非重复类 4xx 一律按原错返回。
+   - `git_create_pr` 在新建 PR 成功时如实返回远端 `headSha` 与 `headShaMatches`；当两者不一致时**故意仍成功返回 PR 编号与链接（`headShaMatches: false`）**，避免吞掉已建好的 PR 信息。真正的硬拦截在 `git_merge_pr`：合并前强制向 Gitee 拉取最新 PR 信息，校验 `state=open`、`head.sha === candidateSha`，并在配置了本地沙箱仓库时按 `pr.base.ref` 复用 `git merge-tree` 再次核验合并路径，防止建 PR 到合并窗口期间目标分支重命名或 PR 改向绕过受保护路径。
+   - **Gitee 默认审查/测试门禁（HTTP 405）处理**：Gitee 仓库默认要求 1 名审查者 + 1 名测试者，直接调合并会返回 `405: 此 Pull Request 未通过设置的审查`。
+     - **标准部署步骤（必做，默认配置）**：人类审批已在钉钉/控制台完成，请在 Gitee 仓库「管理 → Pull Requests 设置」中将「审查人数」与「测试人数」均设为 `0`，保持 `GITEE_AUTO_APPROVE_PR=disabled`（默认关闭）。
+     - **备选开关（仅当仓库必须保留 Gitee 审查/测试计数时）**：可显式设置 `GITEE_AUTO_APPROVE_PR=enabled`。**注意：打开后，机器人会在人类同意合并后使用其仓库管理员权限自动代过 Gitee 的审查与测试门禁**（审批卡片摘要也会显式提示此行为）。具体执行顺序为：`GET /pulls/:n` 校验 `state=open` 与 `head.sha === candidateSha` → 按 `assignees_number > 0` / `testers_number > 0` 依次调用 `POST /pulls/:n/review` 与 `POST /pulls/:n/test`（`{"force":false}`）→ **再次 `GET /pulls/:n` 复查 `state=open` 与 `head.sha === candidateSha`** → `PUT /pulls/:n/merge`。
+3. **Gitee 仓库必须开启分支保护**（必做）：校验 head SHA 与调用 merge 之间仍有很短的时间窗（TOCTOU）。
+   - **不要只设普通保护开关（`protected: true` / `PUT /branches/<branch>/protection`）**：普通保护**不会拦截仓库所有者直接 push**。
+   - 请通过 Gitee API 对**所有主干与发布分支**（若默认分支是 `main`，或有 `release/*`、`develop` 等受保护分支，须逐一设置）配置标准保护规则（`mode: "standard"` 必填）：
+     ```bash
+     curl -X PUT "https://gitee.com/api/v5/repos/<owner>/<repo>/branches/master/setting" \
+       -H "Authorization: Bearer <admin-token>" \
+       -H "Content-Type: application/json" \
+       -d '{"wildcard":"master","pusher":"none","merger":"admin","mode":"standard"}'
+     ```
+     - `pusher: "none"`：禁止任何人（含仓库所有者与机器人）直接推送保护分支，只能走 PR；
+     - `merger: "admin"`：只允许仓库管理员合并 PR；**`GIT_TOKEN` 所属机器人账号必须是该仓库的管理员（admin）**才能执行 `git_merge_pr`。
+   - **机器人管理员令牌托管边界**：因 `GIT_TOKEN` 具备仓库管理员权限（理论上可改保护规则），须使用专用机器人账号、仅授予单个目标仓库权限，并只注入 `proxy-tech` 容器，不得与个人账号令牌混用。
+   - 同时建议对 PR 源分支（如 `ll/*`）限制只有 `GIT_TOKEN` 所属的机器人账号可推送，避免他人在审批与合并之间往 PR 分支追加提交。
 4. 沙箱（docker 模式）：叠加 overlay 启动
    ```bash
    docker compose -f docker-compose.yml -f docker-compose.sandbox.yml up -d --build
@@ -68,7 +87,7 @@ node scripts/init-intranet-env.mjs
   ```
   备份目录权限 `700`、文件 `600`；找不到任何库时退出码 2，任一库失败时退出码 3。
 - 审批转发持久化首次 requestId 与决定；过期后同一决定的重试不再签发新 ApprovalProof，只查询宿主已持久化的结果。宿主返回 OUTBOX_EXPIRED 时网关同步 EXPIRED 并返回 410。升级前已有 forwarded_request_id、但没有首次决定记录的旧行拒绝自动重试（409 DECISION_MISMATCH），需管理员核对宿主记录后处理，不推测旧决定。
-- 沙箱候选提交的引用 `refs/ll-sandbox/*` 目前不会自动回收（只有通过围栏和检查的结果才会写）。定期在 `SANDBOX_REPO_HOST_DIR` 仓库里手工清理，例如删除 14 天前的：
+- 沙箱候选提交的引用 `refs/ll-sandbox/*` 目前不会自动回收（只有通过围栏和检查的结果才会写），同时 `git merge-tree --write-tree`（需要 **Git >= 2.38**；官方 `Dockerfile` 内置 Git 2.39+，裸机运行请先升级 Git）每次模拟合并也会在 `.git/objects` 中产生少量悬空树/blob 对象。建议定期在 `SANDBOX_REPO_HOST_DIR` 仓库里手工清理，例如删除 14 天前的引用并用 `git gc --prune=now` 一并回收悬空对象：
   ```bash
   cd <SANDBOX_REPO_HOST_DIR>
   git for-each-ref --format='%(refname) %(committerdate:unix)' refs/ll-sandbox/ \

@@ -37,7 +37,7 @@ export const PROTECTED_PATH_PATTERNS = [
 ];
 
 const FORBIDDEN_SANDBOX_ENV_RE =
-  /^(GIT_TOKEN|GITEE_|APPROVAL_SECRET|ADMIN_TOKEN|INTERNAL_TOKEN|CONSOLE_TOKEN|CONSOLE_USERS|DINGTALK_|WECOM_|ERP_|SENTRY_|VAULT_|HOST_TOKEN|LLM_API_KEY|OPENAI_)|(SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY|ACCESS_KEY|CREDENTIALS?)$/i;
+  /^(GIT_TOKEN|GIT_CONFIG_|GIT_ASKPASS|GITEE_|APPROVAL_SECRET|ADMIN_TOKEN|INTERNAL_TOKEN|CONSOLE_TOKEN|CONSOLE_USERS|DINGTALK_|WECOM_|ERP_|SENTRY_|VAULT_|HOST_TOKEN|LLM_API_KEY|OPENAI_)|(SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY|ACCESS_KEY|CREDENTIALS?)$/i;
 
 /** Compose service names of the control plane; the sandbox's LLM endpoint may never be one of them. */
 const CONTROL_PLANE_HOSTS = new Set(["gateway", "proxy-tech", "proxy-finance", "timer", "host-tech", "host-finance", "console"]);
@@ -84,6 +84,13 @@ export function normalizeRepoPath(raw: unknown): string {
     s.split("/").some((seg) => seg === "" || seg === "." || seg === "..");
   if (unsafe) throw new ToolError("OWNED_PATHS_VIOLATION", `unsafe path rejected: ${JSON.stringify(s)}`, 403);
   return s;
+}
+
+const PROTECTED_REGEXES = PROTECTED_PATH_PATTERNS.map((p) => globToRegex(p, "i"));
+/** True when a repo-relative path matches a protected pattern (case-insensitive). */
+export function isProtectedPath(rawFile: string): boolean {
+  const file = normalizeRepoPath(rawFile);
+  return PROTECTED_REGEXES.some((rx) => rx.test(file));
 }
 
 export function assertOwnedPaths(changedFiles: string[], ownedPaths: string[]): void {
@@ -186,6 +193,8 @@ export interface SandboxDriverResult {
   candidateSha: string;
   /** Commit the sandbox started from (host-resolved). */
   baseSha?: string;
+  /** Remote branch the base commit was synced from (remote-sync mode only). */
+  baseBranch?: string;
   changedFiles: string[];
   diffSummary: string;
   checksSummary: string;
@@ -251,8 +260,11 @@ export type ExecFn = (cmd: string, args: string[], opts?: ExecOptions) => Promis
 /** Child processes get a minimal environment: the proxy's secrets never reach docker or git. */
 export function minimalExecEnv(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const k of ["PATH", "Path", "SystemRoot", "HOME", "USERPROFILE", "TMPDIR", "TEMP", "DOCKER_HOST", "DOCKER_CONFIG", "DOCKER_CONTEXT", "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY", "LANG"])
+  for (const k of ["PATH", "Path", "SystemRoot", "HOME", "USERPROFILE", "TMPDIR", "TEMP", "DOCKER_HOST", "DOCKER_CONFIG", "DOCKER_CONTEXT", "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY"])
     if (env[k]) out[k] = env[k]!;
+  // Untranslated output: classifiers match `fatal:`/`error:`, which a zh_CN git would print as `致命错误：` (G4-S2).
+  out.LC_ALL = "C";
+  out.LANGUAGE = "";
   return out;
 }
 
@@ -326,6 +338,186 @@ export function assertSafeBaseRef(ref: string): string {
     throw new ToolError("BAD_ARGS", `unsafe base_ref: ${JSON.stringify(ref)}`, 400);
   }
   return ref;
+}
+
+/** Validates a short branch name per git check-ref-format rules (not refs/*, HEAD, @, or option-looking). */
+export function assertSafeBranchName(branch: string): string {
+  if (
+    !branch ||
+    branch.length > 200 ||
+    branch === "@" ||
+    /^HEAD$/i.test(branch) ||
+    branch.startsWith("-") ||
+    branch.startsWith("/") ||
+    branch.endsWith("/") ||
+    branch.startsWith(".") ||
+    branch.endsWith(".") ||
+    branch.endsWith(".lock") ||
+    branch.startsWith("refs/") ||
+    branch.includes("//") ||
+    /[\x00-\x20\x7f\\~^:?*[]|\.\.|@\{/.test(branch) ||
+    branch.split("/").some((seg) => !seg || seg.startsWith(".") || seg.endsWith(".lock"))
+  ) {
+    throw new ToolError("BAD_ARGS", `unsafe branch name: ${JSON.stringify(branch)}`, 400);
+  }
+  return branch;
+}
+
+/** Validates a branch prefix allowlist entry (non-empty, ends with "/", and forms valid git refs). */
+export function assertSafeBranchPrefix(prefix: string): string {
+  if (!prefix || !prefix.endsWith("/")) {
+    throw new ToolError("BAD_ARGS", `branch prefix must be non-empty and end with "/": ${JSON.stringify(prefix)}`, 400);
+  }
+  try {
+    assertSafeBranchName(`${prefix}x`);
+  } catch {
+    throw new ToolError("BAD_ARGS", `unsafe branch prefix: ${JSON.stringify(prefix)}`, 400);
+  }
+  return prefix;
+}
+
+/**
+ * Validates a SANDBOX_ALLOWED_BASE_BRANCHES entry: either an exact safe branch name (e.g. "master", "main")
+ * or a prefix pattern ending in "/*" (e.g. "release/*") (G5-M2).
+ */
+export function assertSafeBaseBranchPattern(pattern: string): string {
+  if (!pattern) {
+    throw new ToolError("BAD_ARGS", `base branch allowlist entry must not be empty`, 400);
+  }
+  if (pattern.endsWith("/*")) {
+    assertSafeBranchPrefix(pattern.slice(0, -1));
+    return pattern;
+  }
+  return assertSafeBranchName(pattern);
+}
+
+/** Returns true when `allowlist` is empty (unrestricted) or `branch` matches an exact name or `prefix/*` entry. */
+export function isAllowedBaseBranch(branch: string, allowlist: readonly string[]): boolean {
+  if (!allowlist.length) return true;
+  return allowlist.some((p) => (p.endsWith("/*") ? branch.startsWith(p.slice(0, -1)) : branch === p));
+}
+
+/** Returns the commit SHA from `git ls-remote` output matching `expectedRef` exactly (avoids suffix tail-matching). */
+export function lsRemoteExactRefSha(stdout: string, expectedRef: string): string | undefined {
+  for (const line of stdout.split(/\r?\n/)) {
+    const [sha, ref] = line.split("\t");
+    if (ref?.trim() === expectedRef && sha && /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(sha.trim())) {
+      return sha.trim().toLowerCase();
+    }
+  }
+  return undefined;
+}
+
+/** Checks whether `git ls-remote` output contains an exact match for `expectedRef` (avoids tail-suffix matching). */
+export function lsRemoteHasExactRef(stdout: string, expectedRef: string): boolean {
+  return lsRemoteExactRefSha(stdout, expectedRef) !== undefined;
+}
+
+const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** Derives a credential-free HTTPS Git URL from a Gitee API base URL and owner/repo. */
+export function deriveGiteeGitUrl(owner: string, repo: string, apiBase?: string): string {
+  const raw = apiBase?.trim() || "https://gitee.com/api/v5";
+  const u = new URL(raw);
+  if (u.protocol !== "http:" && u.protocol !== "https:") {
+    throw new Error(`GITEE_API_BASE must use http(s): ${u.protocol}`);
+  }
+  if (u.username || u.password) {
+    throw new Error("GITEE_API_BASE must not embed credentials");
+  }
+  if (u.search || u.hash) {
+    throw new Error("GITEE_API_BASE must not contain query or fragment");
+  }
+  return `${u.origin}/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}.git`;
+}
+
+/**
+ * Scrubs literal secrets (raw and URL-encoded) plus embedded URL credentials, token query parameters,
+ * and Authorization headers before any truncation, logging, or error return.
+ */
+export function redactSecrets(text: string, secrets: readonly string[]): string {
+  let out = text;
+  for (const s of secrets) {
+    if (!s) continue;
+    out = out.split(s).join("[redacted]");
+    const enc = encodeURIComponent(s);
+    if (enc !== s) {
+      // Case-insensitive match so lowercase percent-encoding (%2b/%2f) from proxies is also scrubbed (G2-M2).
+      out = out.replace(new RegExp(escapeRegExp(enc), "gi"), "[redacted]");
+    }
+  }
+  // Scrub both user:pass@ and single-segment token@ URL userinfo.
+  out = out.replace(/(https?:\/\/)([^/\s@]+)@/gi, "$1[redacted]@");
+  out = out.replace(/([?&](?:access_token|private_token|token)=)[^&\s"'<>]+/gi, "$1[redacted]");
+  // Cover plain headers (Authorization: Bearer ...), JSON ("Authorization":"Bearer ..."), and escaped JSON inside strings (\"Authorization\":\"Bearer ...\").
+  // Any value length, any escaping depth; stop at quotes, backslashes and closing brackets so `[... Bearer x]` keeps its `]` (G4-M2).
+  out = out.replace(/(\bAuthorization(?:\\*["'])?\s*:\s*(?:\\*["'])?(?:Basic|Bearer)\s+)(?!\[redacted\])[^\s"',}\]\\]+/gi, "$1[redacted]");
+  return out;
+}
+
+/** Summarizes already-redacted git stderr, keeping tail diagnostic lines when long banners precede the real error. */
+export function summarizeStderr(redacted: string, max = 300): string {
+  const trimmed = redacted.trim();
+  if (trimmed.length <= max) return trimmed;
+  const diag = trimmed
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => /^(?:error:|fatal:|!\s|remote:)/i.test(l));
+  const picked = diag.length ? diag.join(" | ") : trimmed;
+  return picked.length <= max ? picked : picked.slice(-max);
+}
+
+/**
+ * Builds non-interactive git auth env vars via GIT_CONFIG_* so:
+ * - global/system gitconfig and URL-scoped credential helpers are isolated and disabled;
+ * - the token never appears in URLs, CLI args, .git/config or logs;
+ * - Windows Git Credential Manager never pops up or hangs (credential.helper= + core.askPass= + GCM_INTERACTIVE=never);
+ * - the Basic Authorization header is scoped strictly to the target HTTP(S) origin.
+ */
+export function gitRemoteAuthEnv(
+  remoteUrl: string,
+  token: string,
+  username = "oauth2",
+): { env: Record<string, string>; secrets: string[] } {
+  const entries: [string, string][] = [
+    ["credential.helper", ""],
+    ["core.askPass", ""],
+  ];
+  const env: Record<string, string> = {
+    GIT_TERMINAL_PROMPT: "0",
+    GCM_INTERACTIVE: "never",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null",
+  };
+  const secrets: string[] = [];
+  if (token) secrets.push(token, Buffer.from(token, "utf8").toString("base64"));
+
+  if (/^https?:\/\//i.test(remoteUrl)) {
+    const u = new URL(remoteUrl);
+    if (u.username || u.password) {
+      throw new ToolError("BAD_ARGS", "git remote URL must not embed credentials", 400);
+    }
+    if (u.search || u.hash) {
+      throw new ToolError("BAD_ARGS", "git remote URL must not contain query or fragment", 400);
+    }
+    // Block URL-scoped credential.<url>.helper entries in .git/config (origin, origin/, and full repo URL).
+    const helperUrls = new Set([u.origin, `${u.origin}/`]);
+    if (u.pathname && u.pathname !== "/") helperUrls.add(`${u.origin}${u.pathname}`);
+    for (const h of helperUrls) entries.push([`credential.${h}.helper`, ""]);
+
+    const b64 = Buffer.from(`${username}:${token}`).toString("base64");
+    entries.push([`http.${u.origin}/.extraHeader`, `Authorization: Basic ${b64}`]);
+    secrets.push(b64);
+  } else if (remoteUrl.startsWith("-")) {
+    throw new ToolError("BAD_ARGS", `unsafe git remote URL: ${JSON.stringify(remoteUrl)}`, 400);
+  }
+
+  env.GIT_CONFIG_COUNT = String(entries.length);
+  entries.forEach(([k, v], i) => {
+    env[`GIT_CONFIG_KEY_${i}`] = k;
+    env[`GIT_CONFIG_VALUE_${i}`] = v;
+  });
+  return { env, secrets };
 }
 
 /** Rewrites every ustar header in place (fixing its checksum). Stops at the end-of-archive block. */
@@ -456,6 +648,14 @@ export interface DockerSandboxOptions {
   pidsLimit?: number;
   timeoutMs?: number;
   exec?: ExecFn;
+  /** Optional allowlist of trusted base branch names or `prefix/*` patterns (empty = unrestricted) (G5-M2). */
+  allowedBaseBranches?: string[];
+  /** When set (e.g. GITEE_MODE=live), fetch remote branches before each run so base_ref uses the latest commit. */
+  remoteSync?: {
+    remoteUrl: string;
+    getToken: () => string;
+    username?: string;
+  };
 }
 
 /** Parses the container's last stdout line as JSON; anything else is a clean 502, not a crash. */
@@ -496,6 +696,7 @@ export function createDockerSandboxDriver(opts: DockerSandboxOptions): SandboxDr
   const [uid, gid] = user.split(":").map(Number) as [number, number];
   if (!/^\d+:\d+$/.test(user) || uid === 0 || uid > MAX_TAR_ID || gid > MAX_TAR_ID)
     throw new Error(`sandbox user must be a numeric non-root uid:gid (ids up to ${MAX_TAR_ID}), got ${user}`);
+  const allowedBaseBranches = (opts.allowedBaseBranches ?? []).map((p) => assertSafeBaseBranchPattern(p));
   const outDir = (id: string) => join(scratch, id);
   const indexFile = (id: string) => join(scratch, `${id}.index`);
 
@@ -529,8 +730,14 @@ export function createDockerSandboxDriver(opts: DockerSandboxOptions): SandboxDr
   }
 
   async function collect(id: string, input: SandboxRunInput): Promise<SandboxDriverResult> {
-    const inspect = await must("docker", ["inspect", "-f", '{{index .Config.Labels "ll.base"}}', id]);
-    const baseSha = inspect.stdout.trim();
+    const inspect = await must("docker", ["inspect", "-f", '{{index .Config.Labels "ll.base"}} {{index .Config.Labels "ll.branch"}}', id]);
+    const [baseSha = "", branchLabel] = inspect.stdout.trim().split(/\s+/);
+    let baseBranch: string | undefined;
+    try {
+      baseBranch = branchLabel ? assertSafeBranchName(branchLabel) : undefined;
+    } catch {
+      baseBranch = undefined;
+    }
     if (!/^[0-9a-f]{40,64}$/.test(baseSha)) throw new ToolError("SANDBOX_HOST_ERROR", "sandbox container has no base commit label", 502);
 
     const waited = await exec("docker", ["wait", id], { timeoutMs });
@@ -594,6 +801,7 @@ export function createDockerSandboxDriver(opts: DockerSandboxOptions): SandboxDr
       containerId: id,
       candidateSha,
       baseSha,
+      ...(baseBranch ? { baseBranch } : {}),
       changedFiles,
       diffSummary,
       checksSummary,
@@ -614,8 +822,139 @@ export function createDockerSandboxDriver(opts: DockerSandboxOptions): SandboxDr
     async run(input) {
       const id = input.containerId;
       assertZeroSecretSandboxEnv(input.env);
-      const ref = assertSafeBaseRef(input.baseRef ?? "HEAD");
-      const baseSha = (await git(["rev-parse", "--verify", "--quiet", "--end-of-options", `${ref}^{commit}`])).stdout.trim();
+      const hardenedGit = [
+        "-c", "safe.directory=*", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+        "-c", "core.excludesFile=/dev/null", "-c", "core.autocrlf=false", "-c", "core.symlinks=true",
+        "-c", "gc.auto=0", "--literal-pathspecs", "-C", opts.repoRoot,
+      ];
+      const tryResolve = async (spec: string): Promise<string | null> => {
+        const r = await exec("git", [...hardenedGit, "rev-parse", "--verify", "--quiet", "--end-of-options", spec]);
+        return r.code === 0 ? r.stdout.trim() : null;
+      };
+
+      let baseSha: string;
+      let baseBranch: string | undefined;
+      if (opts.remoteSync) {
+        // Validate base_ref before hitting the remote so bad inputs fail fast with 400.
+        let branchToSync: string;
+        if (input.baseRef !== undefined) {
+          const rawRef = input.baseRef;
+          assertSafeBaseRef(rawRef);
+          if (/^HEAD(?:[~^].*)?$/i.test(rawRef)) {
+            throw new ToolError(
+              "BAD_ARGS",
+              `base_ref ${JSON.stringify(rawRef)} is not allowed in remote-sync mode; omit base_ref to use the repo's default branch or pass an explicit branch name`,
+              400,
+            );
+          }
+          // Unconditionally refuse >=7-char hex strings (Git's default minimum abbreviated SHA length) so remote
+          // tag/PR commits never create a hijack blind spot, while 4..6-char branch names like "2026"/"cafe" stay
+          // usable without DoS-prone --disambiguate checks (G5-M2).
+          if (/^(?:refs|origin|tags|heads|remotes)\//i.test(rawRef) || /^[0-9a-f]{7,64}$/i.test(rawRef)) {
+            throw new ToolError(
+              "BAD_ARGS",
+              `base_ref ${JSON.stringify(rawRef)} must be an explicit branch name in remote-sync mode (not a SHA, tag, or ref prefix)`,
+              400,
+            );
+          }
+          branchToSync = assertSafeBranchName(rawRef);
+          if (await tryResolve(`refs/tags/${branchToSync}`)) {
+            throw new ToolError(
+              "BAD_ARGS",
+              `base_ref ${JSON.stringify(branchToSync)} collides with a tag name; pass a branch name only`,
+              400,
+            );
+          }
+        } else {
+          const sym = await exec("git", [...hardenedGit, "symbolic-ref", "--short", "HEAD"]);
+          const checkedOut = sym.code === 0 ? sym.stdout.trim() : "";
+          if (!checkedOut) {
+            throw new ToolError("BAD_ARGS", "sandbox repo is in detached HEAD; specify an explicit base_ref branch", 400);
+          }
+          branchToSync = assertSafeBranchName(checkedOut);
+        }
+        if (!isAllowedBaseBranch(branchToSync, allowedBaseBranches)) {
+          throw new ToolError(
+            "BASE_BRANCH_NOT_ALLOWED",
+            `base_ref ${JSON.stringify(branchToSync)} is not in SANDBOX_ALLOWED_BASE_BRANCHES (${allowedBaseBranches.join(", ")})`,
+            403,
+          );
+        }
+
+        const token = opts.remoteSync.getToken();
+        const { env: authEnv, secrets } = gitRemoteAuthEnv(opts.remoteSync.remoteUrl, token, opts.remoteSync.username);
+        // Because fetch uses --no-tags, also check remote tags directly so newly created remote tags cannot be
+        // hijacked by a same-named remote branch (G2-M1).
+        if (input.baseRef !== undefined) {
+          const lsTag = await exec(
+            "git",
+            [...hardenedGit, "ls-remote", "--tags", "--", opts.remoteSync.remoteUrl, `refs/tags/${branchToSync}`],
+            { env: authEnv, timeoutMs: 60_000 },
+          );
+          if (lsTag.timedOut) throw new ToolError("SANDBOX_TIMEOUT", "git ls-remote --tags timed out", 504, true);
+          if (lsTag.code !== 0) {
+            const msg = summarizeStderr(redactSecrets(lsTag.stderr, secrets), 300);
+            throw new ToolError("SANDBOX_HOST_ERROR", `git ls-remote --tags failed (${lsTag.code}): ${msg}`, 502, true);
+          }
+          if (lsRemoteHasExactRef(lsTag.stdout, `refs/tags/${branchToSync}`)) {
+            throw new ToolError(
+              "BAD_ARGS",
+              `base_ref ${JSON.stringify(branchToSync)} collides with a remote tag name; pass a branch name only`,
+              400,
+            );
+          }
+        }
+        const fetched = await exec(
+          "git",
+          [
+            ...hardenedGit,
+            "fetch", "--prune", "--no-tags", "--no-recurse-submodules",
+            "--", opts.remoteSync.remoteUrl, "+refs/heads/*:refs/remotes/origin/*",
+          ],
+          { env: authEnv, timeoutMs: 120_000 },
+        );
+        if (fetched.timedOut) throw new ToolError("SANDBOX_TIMEOUT", "git fetch timed out", 504, true);
+        if (fetched.code !== 0) {
+          const msg = summarizeStderr(redactSecrets(fetched.stderr, secrets), 300);
+          throw new ToolError("SANDBOX_HOST_ERROR", `git fetch failed (${fetched.code}): ${msg}`, 502, true);
+        }
+
+        // Resolve strictly through refs/remotes/origin/<branch> so local branches, tags, SHAs, or origin/HEAD can never hijack it.
+        const resolved = await tryResolve(`refs/remotes/origin/${branchToSync}^{commit}`);
+        if (!resolved) {
+          throw new ToolError("BAD_ARGS", `remote branch ${JSON.stringify(branchToSync)} not found on origin`, 400);
+        }
+        baseSha = resolved;
+        baseBranch = branchToSync;
+      } else {
+        if (allowedBaseBranches.length) {
+          let localBranch: string;
+          if (input.baseRef !== undefined) {
+            localBranch = assertSafeBranchName(input.baseRef);
+          } else {
+            const sym = await exec("git", [...hardenedGit, "symbolic-ref", "--short", "HEAD"]);
+            const checkedOut = sym.code === 0 ? sym.stdout.trim() : "";
+            if (!checkedOut) {
+              throw new ToolError("BAD_ARGS", "sandbox repo is in detached HEAD; specify an explicit base_ref branch", 400);
+            }
+            localBranch = assertSafeBranchName(checkedOut);
+          }
+          if (!isAllowedBaseBranch(localBranch, allowedBaseBranches)) {
+            throw new ToolError(
+              "BASE_BRANCH_NOT_ALLOWED",
+              `base_ref ${JSON.stringify(localBranch)} is not in SANDBOX_ALLOWED_BASE_BRANCHES (${allowedBaseBranches.join(", ")})`,
+              403,
+            );
+          }
+          const resolved = await tryResolve(`refs/heads/${localBranch}^{commit}`);
+          if (!resolved) throw new ToolError("BAD_ARGS", `branch ${JSON.stringify(localBranch)} not found`, 400);
+          baseSha = resolved;
+          baseBranch = localBranch;
+        } else {
+          const ref = assertSafeBaseRef(input.baseRef ?? "HEAD");
+          baseSha = (await git(["rev-parse", "--verify", "--quiet", "--end-of-options", `${ref}^{commit}`])).stdout.trim();
+        }
+      }
       await cleanup(id); // leftovers of an earlier launch with the same key
       mkdirSync(scratch, { recursive: true });
       const archive = await git(["archive", "--format=tar", baseSha], { maxBytes: 512 * 1024 * 1024, timeoutMs: 120_000, binary: true });
@@ -625,6 +964,7 @@ export function createDockerSandboxDriver(opts: DockerSandboxOptions): SandboxDr
       await must("docker", [
         "create", "--name", id,
         "--label", "ll.sandbox=1", "--label", `ll.base=${baseSha}`,
+        ...(baseBranch ? ["--label", `ll.branch=${baseBranch}`] : []),
         "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
         "--user", user,
         "--memory", opts.memory ?? "2g", "--cpus", opts.cpus ?? "2", "--pids-limit", String(opts.pidsLimit ?? 256),

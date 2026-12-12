@@ -46,6 +46,7 @@ const runtime = createGatewayRuntime({
   approvalTargets: conf.approvalTargets,
   consoleCanApprove: conf.consoleCanApprove,
   consoleApprovers: conf.consoleApprovers,
+  giteeAutoApprovePr: conf.giteeAutoApprovePr,
   cardTransport: dingtalkLive
     ? createLiveDingTalkCardTransport({
         clientId: env.DINGTALK_CLIENT_ID!,

@@ -37,7 +37,16 @@ export class Vault {
 }
 
 export class ToolError extends Error {
-  constructor(public code: string, message: string, public status = 400, public retryable = false) {
+  constructor(
+    public code: string,
+    message: string,
+    public status = 400,
+    public retryable = false,
+    /** Set true when a remote side effect may already have occurred before a 4xx error (do not abandon external_intents). */
+    public keepIntent = false,
+    /** Set true only for strictly read-only pre-write checks (safe to abandon external_intents even on 5xx/timeout). */
+    public preWrite = false,
+  ) {
     super(message);
   }
 }

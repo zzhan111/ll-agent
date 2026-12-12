@@ -543,3 +543,190 @@ describe("demo triggers", () => {
     expect((await post("/api/demo/finance", {})).status).toBe(401);
   });
 });
+
+describe("git_merge_pr approval card transparency for GITEE_AUTO_APPROVE_PR (G-M4, G2-S1)", () => {
+  it("notes auto-approval of Gitee review/test gates on git_merge_pr approval cards when enabled", async () => {
+    const { post, api } = setup({ giteeAutoApprovePr: true });
+    const r = await post(
+      "/internal/approvals",
+      {
+        domain: "tech",
+        taskId: "sre-auto-1",
+        outbox: { id: "ob-merge-auto", tool: "git_merge_pr", args: { pr_number: 7, candidateSha: "a".repeat(40) }, summary: "合并 PR #7" },
+      },
+      { authorization: `Bearer ${TOKENS.internal}` },
+    );
+    expect(r.status).toBe(200);
+    const list = await (await api("/api/approvals?status=PENDING")).json();
+    const row = list.find((a: any) => a.outboxId === "ob-merge-auto");
+    expect(row.summary).toContain("GITEE_AUTO_APPROVE_PR");
+    expect(row.card.cardData.cardParamMap.summary).toContain("代过 Gitee 审查与测试门禁");
+  });
+
+  it("still surfaces GITEE_AUTO_APPROVE_PR when tool-proxy /v1/_sandbox returns 404 with giteeAutoApprovePr: true", async () => {
+    const { post, api } = setup({
+      giteeAutoApprovePr: false,
+      fetch: (async (input: any) => {
+        if (String(input).includes("/v1/_sandbox/")) {
+          return new Response(JSON.stringify({ ok: false, error: { code: "NOT_FOUND" }, giteeAutoApprovePr: true }), {
+            status: 404,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
+      }) as typeof fetch,
+    });
+    const r = await post(
+      "/internal/approvals",
+      {
+        domain: "tech",
+        taskId: "sre-auto-404",
+        outbox: { id: "ob-merge-404", tool: "git_merge_pr", args: { pr_number: 9, candidateSha: "b".repeat(40) }, summary: "合并 PR #9" },
+      },
+      { authorization: `Bearer ${TOKENS.internal}` },
+    );
+    expect(r.status).toBe(200);
+    const list = await (await api("/api/approvals?status=PENDING")).json();
+    const row = list.find((a: any) => a.outboxId === "ob-merge-404");
+    expect(row.summary).toContain("GITEE_AUTO_APPROVE_PR");
+    expect(row.card.cardData.cardParamMap.summary).toContain("代过 Gitee 审查与测试门禁");
+  });
+
+  it("git_create_pr card names the sandbox base branch and warns when it differs from the PR target (G3-M4)", async () => {
+    const { post, api, sandbox } = setup();
+    const sha = "c".repeat(40);
+    sandbox.set(`sre-base/${sha}`, { changedFiles: ["src/a.ts"], checks: { summary: "typecheck ✔", rounds: 1 }, baseSha: "d".repeat(40), baseBranch: "side" });
+    for (const [ob, base] of [["ob-base-diff", "master"], ["ob-base-same", "side"]] as const) {
+      const r = await post(
+        "/internal/approvals",
+        { domain: "tech", taskId: "sre-base", outbox: { id: ob, tool: "git_create_pr", args: { title: "t", branch: "ll/x", base, diff: "d", candidateSha: sha }, summary: "pr" } },
+        { authorization: `Bearer ${TOKENS.internal}` },
+      );
+      expect(r.status).toBe(200);
+    }
+    const list = await (await api("/api/approvals?status=PENDING")).json();
+    const diff = list.find((a: any) => a.outboxId === "ob-base-diff").card.cardData.cardParamMap;
+    const same = list.find((a: any) => a.outboxId === "ob-base-same").card.cardData.cardParamMap;
+    expect(diff.checksSummary).toContain("沙箱基线分支 side 与 PR 目标分支 master 不同");
+    expect(diff.rollbackHint).toContain(`side@${"d".repeat(12)}`);
+    expect(same.checksSummary).not.toContain("沙箱基线分支");
+
+    // G4-M1: the tool type comes from outbox.tool, so an extra pr_number in git_create_pr args cannot hide the warning
+    const r2 = await post(
+      "/internal/approvals",
+      { domain: "tech", taskId: "sre-base", outbox: { id: "ob-base-forged", tool: "git_create_pr", args: { title: "t", branch: "ll/x", base: "master", diff: "d", candidateSha: sha, pr_number: 1 }, summary: "pr" } },
+      { authorization: `Bearer ${TOKENS.internal}` },
+    );
+    expect(r2.status).toBe(200);
+    const forged = (await (await api("/api/approvals?status=PENDING")).json()).find((a: any) => a.outboxId === "ob-base-forged").card.cardData.cardParamMap;
+    expect(forged.checksSummary).toContain("沙箱基线分支 side 与 PR 目标分支 master 不同");
+  });
+
+  it("git_create_pr card uses the proxy's simulated-merge paths and surfaces a failed merge check (G4-M1)", async () => {
+    const seen: string[] = [];
+    const sha = "e".repeat(40);
+    const body = (url: URL) =>
+      url.searchParams.get("base") === "main"
+        ? { mergePreview: { base: "main", baseSha: "f".repeat(40), paths: ["src/a.ts", "src/b.ts"] } }
+        : { mergePreview: { base: "dev", error: { code: "BASE_MISMATCH", message: "would change .github/workflows/ci.yml" } } };
+    const { post, api } = setup({
+      fetch: (async (input: any) => {
+        const url = new URL(String(input));
+        seen.push(url.pathname + url.search);
+        if (url.pathname.startsWith("/v1/_sandbox/"))
+          return new Response(JSON.stringify({ ok: true, changedFiles: ["src/a.ts"], checks: { summary: "ok", rounds: 1 }, baseSha: "d".repeat(40), baseBranch: url.searchParams.get("base"), ...body(url) }), { status: 200 });
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }) as typeof fetch,
+    });
+    for (const [ob, base] of [["ob-prev-ok", "main"], ["ob-prev-bad", "dev"]] as const) {
+      const r = await post(
+        "/internal/approvals",
+        { domain: "tech", taskId: "sre-prev", outbox: { id: ob, tool: "git_create_pr", args: { title: "t", branch: "ll/x", base, diff: "d", candidateSha: sha }, summary: "pr" } },
+        { authorization: `Bearer ${TOKENS.internal}` },
+      );
+      expect(r.status).toBe(200);
+    }
+    expect(seen).toContain(`/v1/_sandbox/sre-prev/${sha}?base=main`);
+    const list = await (await api("/api/approvals?status=PENDING")).json();
+    expect(list.find((a: any) => a.outboxId === "ob-prev-ok").card.cardData.cardParamMap.affectedPaths).toBe("src/a.ts, src/b.ts");
+    expect(list.find((a: any) => a.outboxId === "ob-prev-bad").card.cardData.cardParamMap.checksSummary).toContain("would change .github/workflows/ci.yml");
+  });
+
+  it("git_merge_pr card queries ?prNumber= for mergePreview, and non-string base on git_create_pr warns without defaulting to master (G5-M1, G5-S3)", async () => {
+    const seen: string[] = [];
+    const sha = "f".repeat(40);
+    const { post, api } = setup({
+      fetch: (async (input: any) => {
+        const url = new URL(String(input));
+        seen.push(url.pathname + url.search);
+        if (url.pathname.startsWith("/v1/_sandbox/")) {
+          const prNum = url.searchParams.get("prNumber");
+          const preview =
+            prNum === "10"
+              ? { mergePreview: { base: "main", baseSha: "e".repeat(40), paths: ["src/a.ts"] } }
+              : prNum === "11"
+                ? { mergePreview: { base: "#11", error: { code: "BASE_MISMATCH", message: "would change .github/workflows/ci.yml" } } }
+                : {};
+          return new Response(
+            JSON.stringify({ ok: true, changedFiles: ["src/old.ts"], checks: { summary: "ok", rounds: 1 }, baseSha: "d".repeat(40), baseBranch: "main", ...preview }),
+            { status: 200 },
+          );
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }) as typeof fetch,
+    });
+
+    // 1. git_merge_pr with passing preview -> passes ?prNumber=10 and uses simulated-merge paths
+    expect(
+      (
+        await post(
+          "/internal/approvals",
+          { domain: "tech", taskId: "sre-m5", outbox: { id: "ob-m-ok", tool: "git_merge_pr", args: { pr_number: 10, candidateSha: sha }, summary: "merge 10" } },
+          { authorization: `Bearer ${TOKENS.internal}` },
+        )
+      ).status,
+    ).toBe(200);
+    // 2. git_merge_pr with failing preview -> passes ?prNumber=11 and surfaces warning on card
+    expect(
+      (
+        await post(
+          "/internal/approvals",
+          { domain: "tech", taskId: "sre-m5", outbox: { id: "ob-m-bad", tool: "git_merge_pr", args: { pr_number: 11, candidateSha: sha }, summary: "merge 11" } },
+          { authorization: `Bearer ${TOKENS.internal}` },
+        )
+      ).status,
+    ).toBe(200);
+    // 3. git_create_pr with non-string base -> does NOT query ?base=master and warns on card (G5-S3)
+    expect(
+      (
+        await post(
+          "/internal/approvals",
+          { domain: "tech", taskId: "sre-m5", outbox: { id: "ob-bad-base", tool: "git_create_pr", args: { title: "t", branch: "ll/x", base: ["other"], diff: "d", candidateSha: sha }, summary: "pr" } },
+          { authorization: `Bearer ${TOKENS.internal}` },
+        )
+      ).status,
+    ).toBe(200);
+
+    expect(seen).toContain(`/v1/_sandbox/sre-m5/${sha}?prNumber=10`);
+    expect(seen).toContain(`/v1/_sandbox/sre-m5/${sha}?prNumber=11`);
+    expect(seen).toContain(`/v1/_sandbox/sre-m5/${sha}`);
+    expect(seen.some((u) => u.includes("?base=master"))).toBe(false);
+
+    const list = await (await api("/api/approvals?status=PENDING")).json();
+    const okCard = list.find((a: any) => a.outboxId === "ob-m-ok").card.cardData.cardParamMap;
+    const badCard = list.find((a: any) => a.outboxId === "ob-m-bad").card.cardData.cardParamMap;
+    const badBaseCard = list.find((a: any) => a.outboxId === "ob-bad-base").card.cardData.cardParamMap;
+    expect(okCard.affectedPaths).toBe("src/a.ts");
+    expect(badCard.checksSummary).toContain("PR #11");
+    expect(badCard.checksSummary).toContain(".github/workflows/ci.yml");
+    expect(badBaseCard.checksSummary).toContain("base 不是合法字符串");
+  });
+
+  it("rejects invalid GITEE_AUTO_APPROVE_PR values in gateway config", async () => {
+    const { resolveGatewayEnv } = await import("../src/config.js");
+    expect(() => resolveGatewayEnv({ GITEE_AUTO_APPROVE_PR: "yes" })).toThrow(/GITEE_AUTO_APPROVE_PR must be/);
+    expect(resolveGatewayEnv({ GITEE_AUTO_APPROVE_PR: "enabled" }).giteeAutoApprovePr).toBe(true);
+    expect(resolveGatewayEnv({ GITEE_AUTO_APPROVE_PR: "disabled" }).giteeAutoApprovePr).toBe(false);
+    expect(resolveGatewayEnv({}).giteeAutoApprovePr).toBe(false);
+  });
+});

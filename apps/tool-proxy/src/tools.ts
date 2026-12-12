@@ -58,8 +58,12 @@ async function externalOnce<T>(c: HandlerCtx, fromEffect: (payload: any, id: num
   try {
     return await call();
   } catch (e) {
-    // Only a definitive 4xx refusal proves nothing was written outside; a 5xx/timeout keeps the intent (OUTCOME_UNKNOWN).
-    if (e instanceof ToolError && e.status >= 400 && e.status < 500) c.world.abandonExternal(key);
+    // Only a definitive 4xx refusal with no prior remote write — or a strictly read-only pre-write check
+    // (preWrite: true, keepIntent: false) — proves nothing happened outside; any write-stage 5xx/timeout or
+    // post-write error (keepIntent: true) keeps the intent (OUTCOME_UNKNOWN) (G5-S4).
+    if (e instanceof ToolError && !e.keepIntent && ((e.status >= 400 && e.status < 500) || e.preWrite)) {
+      c.world.abandonExternal(key);
+    }
     throw e;
   }
 }
@@ -134,6 +138,7 @@ export const TECH_TOOLS: ProxyTool[] = [
     handler: async (a, c) => {
       const token = c.vault.get("GIT_TOKEN"); // the proxy authenticates; the host never sees the token
       need(c.idempotencyKey, "IDEMPOTENCY_REQUIRED", "git_create_pr needs an Idempotency-Key");
+      need(a.base === undefined || a.base === null || typeof a.base === "string", "BAD_ARGS", "base must be a branch name string");
       const gitee = c.gitee ?? createFixtureGiteeAdapter();
       const create = () => gitee.createPullRequest({
         title: String(a.title),
@@ -141,7 +146,9 @@ export const TECH_TOOLS: ProxyTool[] = [
         base: a.base ? String(a.base) : undefined,
         body: a.body ? String(a.body) : "",
         diff: String(a.diff),
-        candidateSha: a.candidateSha ? String(a.candidateSha) : undefined,
+        // "" is an invalid SHA (400 in live mode), not "omitted" (G3-S1).
+        candidateSha: a.candidateSha !== undefined && a.candidateSha !== null ? String(a.candidateSha) : undefined,
+        taskId: c.taskId,
         idemKey: c.idempotencyKey!,
         now: c.now,
         token,
@@ -164,6 +171,7 @@ export const TECH_TOOLS: ProxyTool[] = [
         prNumber,
         candidateSha: String(a.candidateSha),
         mergeMethod,
+        taskId: c.taskId,
         idemKey: c.idempotencyKey!,
         now: c.now,
         token,
