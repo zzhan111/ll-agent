@@ -47,16 +47,24 @@ function runVitest(pkg, tmp) {
     let err = "";
     p.stderr.on("data", (d) => (err += d));
     p.on("close", (code) => {
-      if (!existsSync(outFile)) return resolve({ ran: true, error: `vitest 没有产出 JSON（exit ${code}）：${err.slice(-2000)}`, total: 0, passed: 0, failed: 0, skipped: 0, files: 0, assertions: [] });
-      const j = JSON.parse(readFileSync(outFile, "utf8"));
-      const assertions = j.testResults.flatMap((f) => f.assertionResults.map((a) => ({
+      if (!existsSync(outFile)) return resolve({ ran: true, exitCode: code, error: `vitest 没有产出 JSON（exit ${code}）：${err.slice(-2000)}`, total: 0, passed: 0, failed: 0, skipped: 0, files: 0, assertions: [], suiteErrors: [] });
+      let j;
+      try {
+        j = JSON.parse(readFileSync(outFile, "utf8"));
+      } catch (parseErr) {
+        return resolve({ ran: true, exitCode: code, error: `vitest JSON 解析失败（exit ${code}）：${String(parseErr)}`, total: 0, passed: 0, failed: 0, skipped: 0, files: 0, assertions: [], suiteErrors: [] });
+      }
+      const assertions = (j.testResults ?? []).flatMap((f) => (f.assertionResults ?? []).map((a) => ({
         fullName: a.fullName ?? [...(a.ancestorTitles ?? []), a.title].join(" "),
         status: a.status, file: f.name.replace(ROOT + "/", ""), failureMessages: a.failureMessages ?? [],
       })));
+      const suiteErrors = (j.testResults ?? [])
+        .filter((f) => f.status === "failed" && ((f.assertionResults?.length ?? 0) === 0 || (f.message && !f.assertionResults?.some((a) => a.status === "failed"))))
+        .map((f) => `${f.name.replace(ROOT + "/", "")}: ${f.message || "suite failed without assertions"}`);
       resolve({
-        ran: true, exitCode: code, total: j.numTotalTests, passed: j.numPassedTests, failed: j.numFailedTests,
-        skipped: (j.numPendingTests ?? 0) + (j.numTodoTests ?? 0), files: j.testResults.length, assertions,
-        suiteErrors: j.testResults.filter((f) => f.status === "failed" && f.assertionResults.length === 0).map((f) => `${f.name.replace(ROOT + "/", "")}: ${f.message}`),
+        ran: true, exitCode: code, success: j.success !== false, total: j.numTotalTests ?? 0, passed: j.numPassedTests ?? 0, failed: j.numFailedTests ?? 0,
+        skipped: (j.numPendingTests ?? 0) + (j.numTodoTests ?? 0), files: (j.testResults ?? []).length, assertions,
+        suiteErrors,
       });
     });
   });
@@ -124,10 +132,27 @@ const testRuns = [];
 for (const p of packages) testRuns.push(await runVitest(p, tmp));
 rmSync(tmp, { recursive: true, force: true });
 const pkgStats = packages.map((p, i) => ({ ...p, tests: testRuns[i], src: countSrc(p.dir) }));
+const hasPkgTestFailure = (t) =>
+  Boolean(t.ran && (t.error || t.exitCode !== 0 || t.success === false || (t.suiteErrors?.length ?? 0) > 0 || t.failed > 0));
+
 for (const p of pkgStats) {
   const t = p.tests;
-  const status = !t.ran ? c.yellow(`0 个测试（${t.reason}）`) : t.error ? c.red(t.error) : t.failed ? c.red(`${t.passed}/${t.total} 通过，${t.failed} 失败`) : c.green(`${t.passed}/${t.total} 通过`);
+  const suiteErrCount = t.suiteErrors?.length ?? 0;
+  const status = !t.ran
+    ? c.yellow(`0 个测试（${t.reason}）`)
+    : t.error
+      ? c.red(t.error)
+      : hasPkgTestFailure(t)
+        ? c.red(`${t.passed}/${t.total} 通过，${t.failed} 失败${suiteErrCount ? `，${suiteErrCount} 套件错误` : ""}${t.exitCode ? `（exit ${t.exitCode}）` : ""}`)
+        : c.green(`${t.passed}/${t.total} 通过`);
   log(`  ${p.name.padEnd(20)} ${status}  ${c.dim(`src ${p.src.files} 个文件 / ${p.src.lines} 行`)}`);
+  if (suiteErrCount) {
+    for (const se of t.suiteErrors) log(c.red(`    [suite error] ${se.slice(0, 600)}`));
+  }
+  for (const a of (t.assertions ?? []).filter((x) => x.status === "failed")) {
+    const detail = (a.failureMessages ?? []).join("\n").trim().slice(0, 600);
+    log(c.red(`    [FAIL] ${a.file} > ${a.fullName}${detail ? `\n      ${detail.replace(/\n/g, "\n      ")}` : ""}`));
+  }
 }
 
 // test 类不变量
@@ -187,8 +212,9 @@ for (const r of results.values()) counts[r.status]++;
 const httpBad = http.filter((e) => !e.ok).length;
 const totalTests = pkgStats.reduce((s, p) => s + p.tests.total, 0);
 const passedTests = pkgStats.reduce((s, p) => s + p.tests.passed, 0);
-const failedTests = pkgStats.reduce((s, p) => s + p.tests.failed, 0);
+const failedPkgs = pkgStats.filter((p) => hasPkgTestFailure(p.tests));
 log(c.bold(`\n驾驶舱已生成：${out}`));
 log(`  灯：${c.green(`绿 ${counts.pass}`)} · ${c.red(`红 ${counts.fail}`)} · ${c.yellow(`琥珀 ${counts.uncovered}`)}   测试：${passedTests}/${totalTests} 通过   HTTP 边：${http.length - httpBad}/${http.length} 有代码依据   用时 ${((Date.now() - t0) / 1000).toFixed(1)}s`);
 if (httpBad) log(c.red(`  ⚠ ${httpBad} 条声明的 HTTP 边在代码里找不到依据，雷达图上已标红`));
-process.exit(strict && (counts.fail || httpBad || failedTests) ? 1 : 0);
+if (failedPkgs.length) log(c.red(`  ⚠ ${failedPkgs.length} 个包的测试存在失败或套件错误：${failedPkgs.map((p) => p.name).join(", ")}`));
+process.exit(strict && (counts.fail || httpBad || failedPkgs.length) ? 1 : 0);

@@ -74,7 +74,7 @@ export function setup(over: Partial<GatewayConfig> = {}) {
   const hosts = { tech: new FakeHost("tech"), finance: new FakeHost("finance") };
   const calls: Call[] = [];
   /** `${taskId}/${sha}` -> what proxy-tech's sandbox_jobs would report */
-  const sandbox = new Map<string, { changedFiles: string[]; checks: { summary: string; rounds: number }; baseSha: string }>();
+  const sandbox = new Map<string, { changedFiles: string[]; checks: { summary: string; rounds: number }; baseSha: string; baseBranch?: string }>();
   const timer = { down: false, clock: { ok: true, now: 1_700_000_000_000, realNow: 1_699_000_000_000, offsetMs: 3_600_000 } };
   let t = Date.now();
   const clock = { now: () => t, advance: (ms: number) => (t += ms) };

@@ -55,6 +55,20 @@ export interface ProxyConfig {
 
 const sha = (v: unknown) => createHash("sha256").update(canonicalJson(v)).digest("hex");
 
+/**
+ * Generic T9 backstop for Authorization headers not derived from the vault. Accepts plain, JSON, and escaped-JSON
+ * (`\"Authorization\":\"Bearer ...\"`) forms, but only flags credential-shaped values (16+ chars mixing letters and
+ * digits) so prose such as a PR titled "Fix Authorization: Bearer middleware" is not blocked (G3-M3).
+ */
+const AUTH_HEADER_RE = /\bAuthorization(?:\\?["'])?\s*:\s*(?:\\?["'])?(?:Basic|Bearer)\s+([A-Za-z0-9+/_.=~-]+)/gi;
+export function hasAuthorizationCredential(text: string): boolean {
+  for (const m of text.matchAll(AUTH_HEADER_RE)) {
+    const v = m[1]!;
+    if (v.length >= 16 && /[A-Za-z]/.test(v) && /\d/.test(v)) return true;
+  }
+  return false;
+}
+
 export function createProxyApp(cfg: ProxyConfig) {
   const now = cfg.clock ?? Date.now;
   const vault = cfg.vault ?? Vault.mock(cfg.domain);
@@ -201,7 +215,7 @@ export function createProxyApp(cfg: ProxyConfig) {
           if (text.includes(Buffer.from(`${u}:${s}`, "utf8").toString("base64"))) return true;
         }
         return false;
-      }) || /\bAuthorization"?\s*:\s*"?(?:Basic|Bearer)\s+(?!\[redacted\])[A-Za-z0-9+/_=-]{8,}/i.test(text);
+      }) || hasAuthorizationCredential(text);
     if (hasSecretLeak) {
       outcome = "SECRET_LEAK_BLOCKED";
       status = 500;

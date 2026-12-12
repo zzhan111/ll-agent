@@ -592,6 +592,26 @@ describe("git_merge_pr approval card transparency for GITEE_AUTO_APPROVE_PR (G-M
     expect(row.card.cardData.cardParamMap.summary).toContain("代过 Gitee 审查与测试门禁");
   });
 
+  it("git_create_pr card names the sandbox base branch and warns when it differs from the PR target (G3-M4)", async () => {
+    const { post, api, sandbox } = setup();
+    const sha = "c".repeat(40);
+    sandbox.set(`sre-base/${sha}`, { changedFiles: ["src/a.ts"], checks: { summary: "typecheck ✔", rounds: 1 }, baseSha: "d".repeat(40), baseBranch: "side" });
+    for (const [ob, base] of [["ob-base-diff", "master"], ["ob-base-same", "side"]] as const) {
+      const r = await post(
+        "/internal/approvals",
+        { domain: "tech", taskId: "sre-base", outbox: { id: ob, tool: "git_create_pr", args: { title: "t", branch: "ll/x", base, diff: "d", candidateSha: sha }, summary: "pr" } },
+        { authorization: `Bearer ${TOKENS.internal}` },
+      );
+      expect(r.status).toBe(200);
+    }
+    const list = await (await api("/api/approvals?status=PENDING")).json();
+    const diff = list.find((a: any) => a.outboxId === "ob-base-diff").card.cardData.cardParamMap;
+    const same = list.find((a: any) => a.outboxId === "ob-base-same").card.cardData.cardParamMap;
+    expect(diff.checksSummary).toContain("沙箱基线分支 side 与 PR 目标分支 master 不同");
+    expect(diff.rollbackHint).toContain(`side@${"d".repeat(12)}`);
+    expect(same.checksSummary).not.toContain("沙箱基线分支");
+  });
+
   it("rejects invalid GITEE_AUTO_APPROVE_PR values in gateway config", async () => {
     const { resolveGatewayEnv } = await import("../src/config.js");
     expect(() => resolveGatewayEnv({ GITEE_AUTO_APPROVE_PR: "yes" })).toThrow(/GITEE_AUTO_APPROVE_PR must be/);

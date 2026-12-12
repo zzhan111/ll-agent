@@ -4,7 +4,7 @@ import {
   defaultExec,
   deriveGiteeGitUrl,
   gitRemoteAuthEnv,
-  lsRemoteHasExactRef,
+  lsRemoteExactRefSha,
   redactSecrets,
   summarizeStderr,
   type ExecFn,
@@ -163,6 +163,46 @@ function matchesSameRepo(repoObj: any, owner: string, repo: string): boolean {
   return false;
 }
 
+/** Strict positive integer PR number check: accepts number or canonical digit string, rejects booleans/arrays/floats. */
+function parsePositivePrNumber(raw: unknown): number | null {
+  if (typeof raw === "number") return Number.isSafeInteger(raw) && raw > 0 ? raw : null;
+  if (typeof raw === "string" && /^[1-9]\d*$/.test(raw)) {
+    const n = Number(raw);
+    return Number.isSafeInteger(n) && n > 0 ? n : null;
+  }
+  return null;
+}
+
+/**
+ * Classifies `git push --porcelain` failure strictly from the target ref's porcelain status line (G3-M2).
+ * Only returns true when Git exited 1 cleanly (`Done` present, no `fatal:`), reported `!\t...:refs/heads/<branch>\t[(remote )?rejected]`,
+ * and applied zero ref updates — ensuring `external_intents` is never released after a partial/uncertain remote write.
+ */
+export function isPorcelainRefRejected(stdout: string, stderr: string, exitCode: number, branch: string): boolean {
+  if (exitCode !== 1) return false;
+  if (/^fatal:/im.test(stderr)) return false;
+  const targetSuffix = `:refs/heads/${branch}`;
+  let targetRejected = false;
+  let sawDone = false;
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    if (rawLine === "Done") {
+      sawDone = true;
+      continue;
+    }
+    const m = /^([ +\-*=!])\t([^\t]+)\t(.+)$/.exec(rawLine);
+    if (!m) continue;
+    const [, flag, refPair, summary] = m;
+    if (flag === "!") {
+      if (refPair!.endsWith(targetSuffix) && /^\[(?:remote )?rejected\]/i.test(summary!)) {
+        targetRejected = true;
+      }
+    } else {
+      return false;
+    }
+  }
+  return targetRejected && sawDone;
+}
+
 export function createLiveGiteeAdapter(opts: LiveGiteeOptions): GiteeAdapter {
   const apiBase = (opts.apiBase?.trim() || "https://gitee.com/api/v5").replace(/\/+$/, "");
   const doFetch = opts.fetch ?? fetch;
@@ -179,7 +219,7 @@ export function createLiveGiteeAdapter(opts: LiveGiteeOptions): GiteeAdapter {
   const tokenSecrets = (token?: string) => {
     if (!token) return [];
     const user = opts.gitUsername ?? "oauth2";
-    return [token, Buffer.from(`${user}:${token}`).toString("base64")];
+    return [token, Buffer.from(token, "utf8").toString("base64"), Buffer.from(`${user}:${token}`, "utf8").toString("base64")];
   };
 
   async function pushCandidate(
@@ -194,10 +234,11 @@ export function createLiveGiteeAdapter(opts: LiveGiteeOptions): GiteeAdapter {
     if (!FULL_SHA_RE.test(candidateSha)) {
       throw new ToolError("BAD_ARGS", `candidateSha must be a full 40- or 64-character lowercase hex SHA, got ${JSON.stringify(candidateSha)}`, 400);
     }
-    if (!taskId || !world.sandboxEvidence(taskId, candidateSha)) {
+    const ev = taskId ? world.sandboxEvidence(taskId, candidateSha) : undefined;
+    if (!ev || !ev.baseSha || !FULL_SHA_RE.test(ev.baseSha)) {
       throw new ToolError(
         "UNVERIFIED_CANDIDATE",
-        `candidateSha ${candidateSha} has no completed sandbox record for task ${taskId ?? "<missing>"}`,
+        `candidateSha ${candidateSha} has no completed sandbox record with baseSha for task ${taskId ?? "<missing>"}`,
         403,
       );
     }
@@ -212,7 +253,7 @@ export function createLiveGiteeAdapter(opts: LiveGiteeOptions): GiteeAdapter {
     }
     const { env: authEnv, secrets } = gitRemoteAuthEnv(gitRemoteUrl, token, opts.gitUsername);
 
-    // Verify the target base branch exists on remote before pushing anything to avoid orphan pushes on bad base.
+    // Verify the target base branch exists on remote and get its exact commit SHA before pushing anything.
     const lsBase = await exec("git", [...baseGit, "ls-remote", "--heads", "--", gitRemoteUrl, `refs/heads/${baseName}`], {
       env: authEnv,
       timeoutMs: 60_000,
@@ -224,23 +265,56 @@ export function createLiveGiteeAdapter(opts: LiveGiteeOptions): GiteeAdapter {
       const msg = summarizeStderr(redactSecrets(lsBase.stderr, secrets), 300);
       throw new ToolError("GIT_PUSH_FAILED", `git ls-remote for base ${baseName} failed (${lsBase.code}): ${msg}`, 502);
     }
-    if (!lsRemoteHasExactRef(lsBase.stdout, `refs/heads/${baseName}`)) {
+    const remoteBaseSha = lsRemoteExactRefSha(lsBase.stdout, `refs/heads/${baseName}`);
+    if (!remoteBaseSha) {
       throw new ToolError("BAD_ARGS", `target base branch ${JSON.stringify(baseName)} does not exist on remote`, 400);
     }
 
-    const pushed = await exec("git", [...baseGit, "push", "--no-follow-tags", "--", gitRemoteUrl, `${candidateSha}:refs/heads/${branch}`], {
-      env: authEnv,
-      timeoutMs: 120_000,
-    });
+    // G3-M4: ensure the sandbox baseSha is equal to or an ancestor of remote refs/heads/<baseName>
+    // so an untrusted host cannot run the sandbox on an unrelated non-protected branch and open a PR into master.
+    const haveBase = await exec("git", [...baseGit, "rev-parse", "--verify", "--quiet", "--end-of-options", `${remoteBaseSha}^{commit}`]);
+    if (haveBase.code !== 0 || haveBase.stdout.trim() !== remoteBaseSha) {
+      const fetchedBase = await exec(
+        "git",
+        [...baseGit, "fetch", "--no-tags", "--no-recurse-submodules", "--", gitRemoteUrl, `+refs/heads/${baseName}:refs/remotes/origin/${baseName}`],
+        { env: authEnv, timeoutMs: 60_000 },
+      );
+      if (fetchedBase.timedOut) {
+        throw new ToolError("GIT_PUSH_FAILED", `git fetch for base ${baseName} timed out`, 504);
+      }
+      if (fetchedBase.code !== 0) {
+        const msg = summarizeStderr(redactSecrets(fetchedBase.stderr, secrets), 300);
+        throw new ToolError("GIT_PUSH_FAILED", `git fetch for base ${baseName} failed (${fetchedBase.code}): ${msg}`, 502);
+      }
+    }
+    const isAncestor = await exec("git", [...baseGit, "merge-base", "--is-ancestor", "--", ev.baseSha, remoteBaseSha]);
+    if (isAncestor.code === 1) {
+      throw new ToolError(
+        "BASE_MISMATCH",
+        `sandbox baseSha ${ev.baseSha.slice(0, 12)} is not an ancestor of target base branch ${JSON.stringify(baseName)} (${remoteBaseSha.slice(0, 12)})`,
+        403,
+      );
+    }
+    if (isAncestor.code !== 0) {
+      const msg = summarizeStderr(redactSecrets(isAncestor.stderr, secrets), 300);
+      throw new ToolError("GIT_PUSH_FAILED", `git merge-base check failed (${isAncestor.code}): ${msg}`, 502);
+    }
+
+    const pushed = await exec(
+      "git",
+      [...baseGit, "push", "--porcelain", "--no-follow-tags", "--", gitRemoteUrl, `${candidateSha}:refs/heads/${branch}`],
+      { env: authEnv, timeoutMs: 120_000 },
+    );
     if (pushed.timedOut) {
       throw new ToolError("GIT_PUSH_FAILED", `git push to ${branch} timed out`, 504, false, true);
     }
     if (pushed.code !== 0) {
-      // Redact full stderr BEFORE matching rejection patterns or truncating (G-M1).
+      // Classify on git's own porcelain lines; redact BEFORE truncating anything returned to the caller (G-M1, G3-M2).
+      const fullStdout = redactSecrets(pushed.stdout, secrets);
       const fullStderr = redactSecrets(pushed.stderr, secrets);
-      const summary = summarizeStderr(fullStderr, 300);
-      if (/non-fast-forward|fetch first|! \[rejected\]|rejected|protected branch|cannot lock ref/i.test(fullStderr)) {
-        // Definitive remote refusal (nothing was written on remote): release external_intents (keepIntent = false).
+      const summary = summarizeStderr(fullStderr || fullStdout, 300);
+      if (isPorcelainRefRejected(pushed.stdout, pushed.stderr, pushed.code, branch)) {
+        // Definitive porcelain refusal for the target ref with zero updates written: release external_intents.
         throw new ToolError("GIT_PUSH_REJECTED", `git push to ${branch} rejected: ${summary}`, 409, false, false);
       }
       throw new ToolError("GIT_PUSH_FAILED", `git push to ${branch} failed (${pushed.code}): ${summary}`, 502, false, true);
@@ -248,8 +322,8 @@ export function createLiveGiteeAdapter(opts: LiveGiteeOptions): GiteeAdapter {
   }
 
   function formatPrResult(data: any, candidateSha?: string, keepIntent = false) {
-    const number = Number(data?.number);
-    if (!Number.isSafeInteger(number) || number <= 0) {
+    const number = parsePositivePrNumber(data?.number);
+    if (number === null) {
       throw new ToolError("GITEE_ERROR", `gitee returned invalid PR number: ${JSON.stringify(data?.number)}`, 502, false, keepIntent);
     }
     const url = String(data.html_url ?? `https://gitee.com/${opts.owner}/${opts.repo}/pulls/${number}`);
@@ -337,8 +411,8 @@ export function createLiveGiteeAdapter(opts: LiveGiteeOptions): GiteeAdapter {
             const list = (await lookup.json().catch(() => [])) as any[];
             const matches = Array.isArray(list)
               ? list.filter((p) => {
-                  const prNum = Number(p?.number);
-                  if (!Number.isSafeInteger(prNum) || prNum <= 0) return false;
+                  const prNum = parsePositivePrNumber(p?.number);
+                  if (prNum === null) return false;
                   if (p?.state !== "open") return false;
                   if (p?.base?.ref !== baseName) return false;
                   if (p?.head?.ref !== safeBranch) return false;

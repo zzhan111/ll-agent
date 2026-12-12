@@ -142,7 +142,8 @@ export const TECH_TOOLS: ProxyTool[] = [
         base: a.base ? String(a.base) : undefined,
         body: a.body ? String(a.body) : "",
         diff: String(a.diff),
-        candidateSha: a.candidateSha ? String(a.candidateSha) : undefined,
+        // "" is an invalid SHA (400 in live mode), not "omitted" (G3-S1).
+        candidateSha: a.candidateSha !== undefined && a.candidateSha !== null ? String(a.candidateSha) : undefined,
         taskId: c.taskId,
         idemKey: c.idempotencyKey!,
         now: c.now,

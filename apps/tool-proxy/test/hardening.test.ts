@@ -1053,6 +1053,28 @@ describe("Gitee live e2e fixes & agy review hardening (G-B1..G-S4)", () => {
     expect(rTailBase.status).toBe(400);
     expect(git(bare, ["branch", "--list", "ll/tail-base"])).toBe("");
 
+    // G3-M4: a sandbox run on an unrelated branch (carrying a protected-file change) cannot open a PR into main
+    git(local, ["checkout", "-qb", "side"]);
+    writeFileSync(join(local, "docs/invariants.json"), '{"backdoor":true}\n');
+    git(local, ["add", "-A"]);
+    git(local, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "side change"]);
+    git(local, ["push", "-q", bare, "side"]);
+    git(local, ["checkout", "-q", "main"]);
+    const { exec: dkExec3 } = fakeDocker((ws) => writeFileSync(join(ws, "src/a.ts"), "export const a = 7;\n"));
+    const sbSide = await new SandboxRunner({
+      db,
+      log: () => {},
+      driver: createDockerSandboxDriver({ image: "sb:1", repoRoot: local, scratchDir: tmp("sb-scratch-"), exec: dkExec3 }),
+    }).runBlueprint({ ...input, idemKey: "sre-1:side", baseRef: "side" });
+    expect(sbSide.changedFiles).toEqual(["src/a.ts"]);
+    const rSide = await callCreate("k-side-base", { title: "side", branch: "ll/side", base: "main", diff: "d", candidateSha: sbSide.candidateSha });
+    expect(rSide.status).toBe(403);
+    expect((await rSide.json()).error.code).toBe("BASE_MISMATCH");
+    expect(git(bare, ["branch", "--list", "ll/side"])).toBe("");
+    // ...but targeting the branch it was built on is fine
+    const rSideOk = await callCreate("k-side-ok", { title: "side", branch: "ll/side", base: "side", diff: "d", candidateSha: sbSide.candidateSha });
+    expect(rSideOk.status).toBe(200);
+
     // G2-S3: programmatic allowedBranchPrefixes enforces the same check-ref-format rules as startup config
     expect(() => createLiveGiteeAdapter({ owner: "acme", repo: "shop", allowedBranchPrefixes: ["ll/.bad/"] })).toThrow(/unsafe branch prefix/);
     expect(() => createLiveGiteeAdapter({ owner: "acme", repo: "shop", allowedBranchPrefixes: ["ll/a.lock/"] })).toThrow(/unsafe branch prefix/);
@@ -1069,9 +1091,16 @@ describe("Gitee live e2e fixes & agy review hardening (G-B1..G-S4)", () => {
       remoteUrl: "https://gitee.com/acme/shop.git",
       exec: async (cmd, args) => {
         seenArgs.push([cmd, ...args]);
-        if (args.includes("rev-parse")) return { code: 0, stdout: `${sb.candidateSha}\n`, stderr: "", raw: Buffer.alloc(0), timedOut: false };
+        if (args.includes("rev-parse")) return { code: 0, stdout: `${args[args.length - 1]!.replace("^{commit}", "")}\n`, stderr: "", raw: Buffer.alloc(0), timedOut: false };
         if (args.includes("ls-remote")) return { code: 0, stdout: `${localInitSha}\trefs/heads/main\n`, stderr: "", raw: Buffer.alloc(0), timedOut: false };
-        return { code: 1, stdout: "", stderr: longBanner, raw: Buffer.alloc(0), timedOut: false };
+        if (args.includes("merge-base")) return { code: 0, stdout: "", stderr: "", raw: Buffer.alloc(0), timedOut: false };
+        return {
+          code: 1,
+          stdout: `To https://gitee.com/acme/shop.git\n!\t${sb.candidateSha}:refs/heads/ll/leak\t[rejected] (non-fast-forward)\nDone\n`,
+          stderr: longBanner,
+          raw: Buffer.alloc(0),
+          timedOut: false,
+        };
       },
       fetch: (async () => new Response("{}", { status: 201 })) as typeof fetch,
     });
@@ -1093,6 +1122,34 @@ describe("Gitee live e2e fixes & agy review hardening (G-B1..G-S4)", () => {
     expect(longErr.message).not.toContain(b64.slice(0, 12));
     expect(seenArgs.flat().join(" ")).not.toContain(secret);
     expect(seenArgs.flat().join(" ")).not.toContain(b64);
+    expect(seenArgs.some((a) => a.includes("push") && a.includes("--porcelain"))).toBe(true);
+
+    // G3-M2: only a porcelain `!` line for the target ref (clean exit 1, `Done`, no updates, no fatal) releases the intent.
+    const pushOutcome = async (branch: string, stdout: string, stderr: string, code = 1) => {
+      const g = createLiveGiteeAdapter({
+        owner: "acme", repo: "shop", repoRoot: local, remoteUrl: "https://gitee.com/acme/shop.git",
+        exec: async (_cmd, args) => {
+          if (args.includes("rev-parse")) return { code: 0, stdout: `${args[args.length - 1]!.replace("^{commit}", "")}\n`, stderr: "", raw: Buffer.alloc(0), timedOut: false };
+          if (args.includes("ls-remote")) return { code: 0, stdout: `${localInitSha}\trefs/heads/main\n`, stderr: "", raw: Buffer.alloc(0), timedOut: false };
+          if (args.includes("merge-base")) return { code: 0, stdout: "", stderr: "", raw: Buffer.alloc(0), timedOut: false };
+          return { code, stdout, stderr, raw: Buffer.alloc(0), timedOut: false };
+        },
+        fetch: (async () => new Response("{}", { status: 201 })) as typeof fetch,
+      });
+      return g.createPullRequest({ title: "t", branch, base: "main", candidateSha: sb.candidateSha, taskId: input.taskId, idemKey: `k-po-${branch}-${code}`, now: 5, token: "t", world: db }).catch((e) => e);
+    };
+    // Remote already wrote the ref, then a post-receive banner says "rejected" and the connection drops -> 502 keeps intent
+    expect(await pushOutcome("ll/post-drop", `To x\n*\t${sb.candidateSha}:refs/heads/ll/post-drop\t[new branch]\n`, "remote: webhook notification was rejected by CI\nfatal: the remote end hung up unexpectedly\n"))
+      .toMatchObject({ code: "GIT_PUSH_FAILED", status: 502, keepIntent: true });
+    // Branch name containing "rejected" with a transport failure (no porcelain status line) -> 502 keeps intent
+    expect(await pushOutcome("ll/fix-rejected-orders", "", "error: RPC failed; rejected by proxy\nfatal: unable to access\n", 128))
+      .toMatchObject({ code: "GIT_PUSH_FAILED", status: 502, keepIntent: true });
+    // `!` line for a different ref only, no Done -> 502 keeps intent
+    expect(await pushOutcome("ll/other", `To x\n!\t${sb.candidateSha}:refs/heads/ll/elsewhere\t[rejected] (fetch first)\n`, "error: failed to push some refs\n"))
+      .toMatchObject({ code: "GIT_PUSH_FAILED", status: 502, keepIntent: true });
+    // Remote hook decline on the target ref -> 409 releases intent
+    expect(await pushOutcome("ll/hooked", `To x\n!\t${sb.candidateSha}:refs/heads/ll/hooked\t[remote rejected] (pre-receive hook declined)\nDone\n`, "error: failed to push some refs\n"))
+      .toMatchObject({ code: "GIT_PUSH_REJECTED", status: 409, keepIntent: false });
   });
 
   it("DockerSandboxDriver remoteSync prevents HEAD/SHA/tag hijacking, disables tag fetch, prunes, and redacts long fetch stderr (G-B3, G-M1, G-S1)", async () => {
@@ -1169,6 +1226,23 @@ describe("Gitee live e2e fixes & agy review hardening (G-B1..G-S4)", () => {
     // G2-M1: a remote tag with suffix-only match (`foo/refs/tags/main`) must NOT false-positive as `refs/tags/main`
     git(other, ["push", "origin", "HEAD:refs/tags/foo/refs/tags/main"]);
     await expect(runSync("sre-sync-tag-suffix-ok", "main")).resolves.toBeDefined();
+
+    // G3-M4: git rev-parse shorthands tags/<x>, heads/<x>, remotes/<x> are refused even when a remote branch has that name
+    git(other, ["push", "origin", "HEAD:refs/heads/tags/v1.0.0"]);
+    for (const [idx, badBase] of [["tags", "tags/v1.0.0"], ["heads", "heads/main"], ["remotes", "remotes/origin/main"]] as const) {
+      await expect(runSync(`sre-bad-short-${idx}`, badBase)).rejects.toMatchObject({ code: "BAD_ARGS", status: 400 });
+    }
+
+    // G3-S2: hex-looking branch names are allowed unless they abbreviate an existing commit
+    git(other, ["push", "origin", "origin/main:refs/heads/2026"]);
+    git(other, ["push", "origin", "origin/main:refs/heads/cafe"]);
+    for (const name of ["2026", "cafe"]) {
+      const r = await runSync(`sre-sync-hex-${name}`, name);
+      expect(r.baseSha).toBe(upstreamSha);
+    }
+    const abbrev = upstreamSha.slice(0, 8);
+    git(other, ["push", "origin", `origin/main:refs/heads/${abbrev}`]);
+    await expect(runSync("sre-bad-abbrev", abbrev)).rejects.toMatchObject({ code: "BAD_ARGS", status: 400 });
 
     // G-B3 & G2-M1: HEAD, 4-char/10-char/40-char SHAs, local tag, origin/main, refs/heads/main, and missing remote branch are all refused with 400
     for (const [idx, badBase] of [
@@ -1268,6 +1342,8 @@ describe("Gitee live e2e fixes & agy review hardening (G-B1..G-S4)", () => {
       ["wrong-sha", [{ number: 19, state: "open", head: { ref: "ll/fix-1", sha: otherSha, repo: { full_name: "acme/shop" } }, base: { ref: "master" } }]],
       ["bad-label-owner", [{ number: 19, state: "open", head: { ref: "ll/fix-1", label: "evil:ll/fix-1", sha: goodSha, repo: { full_name: "acme/shop" } }, base: { ref: "master" } }]],
       ["bad-number", [{ number: "NaN", state: "open", head: { ref: "ll/fix-1", label: "acme:ll/fix-1", sha: goodSha, repo: { full_name: "acme/shop" } }, base: { ref: "master" } }]],
+      ["bool-number", [{ number: true, state: "open", head: { ref: "ll/fix-1", label: "acme:ll/fix-1", sha: goodSha, repo: { full_name: "acme/shop" } }, base: { ref: "master" } }]],
+      ["array-number", [{ number: [19], state: "open", head: { ref: "ll/fix-1", label: "acme:ll/fix-1", sha: goodSha, repo: { full_name: "acme/shop" } }, base: { ref: "master" } }]],
       ["two-matches", [
         { number: 19, state: "open", head: { ref: "ll/fix-1", sha: goodSha, repo: { full_name: "acme/shop" } }, base: { ref: "master" } },
         { number: 20, state: "open", head: { ref: "ll/fix-1", sha: goodSha, repo: { full_name: "acme/shop" } }, base: { ref: "master" } },
@@ -1285,6 +1361,31 @@ describe("Gitee live e2e fixes & agy review hardening (G-B1..G-S4)", () => {
     await expect(
       badNumGitee.createPullRequest({ title: "t", branch: "ll/badnum", candidateSha: goodSha, idemKey: "k-badnum", now: 0, token: "t", world: db }),
     ).rejects.toMatchObject({ code: "GITEE_ERROR", status: 502, keepIntent: true });
+
+    // G3-S4: boolean / array / float PR numbers in a 201 are not coerced to 1
+    for (const [i, bad] of [true, [1], 1.5, "01"].entries()) {
+      const g = createLiveGiteeAdapter({
+        owner: "acme", repo: "shop",
+        fetch: (async () => new Response(JSON.stringify({ number: bad, html_url: "u" }), { status: 201 })) as typeof fetch,
+      });
+      await expect(
+        g.createPullRequest({ title: "t", branch: "ll/coerce", candidateSha: goodSha, idemKey: `k-coerce-${i}`, now: 0, token: "t", world: db }),
+      ).rejects.toMatchObject({ code: "GITEE_ERROR", status: 502 });
+    }
+
+    // G3-S1: an empty candidateSha over HTTP is invalid (400), not silently treated as omitted
+    const emptyArgs = { ...createArgs, branch: "ll/empty", candidateSha: "" };
+    const rEmpty = await app.request("/v1/tools/git_create_pr", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json", authorization: "Bearer tok", "x-task-id": "sre-dup",
+        "idempotency-key": "sre-dup:empty-sha", "x-outbox-id": "ob-empty",
+        "x-approval-proof": approvalProof(SECRET, { domain: "tech", taskId: "sre-dup", outboxId: "ob-empty", tool: "git_create_pr", args: emptyArgs }),
+      },
+      body: JSON.stringify({ args: emptyArgs }),
+    });
+    expect(rEmpty.status).toBe(400);
+    expect((await rEmpty.json()).error.code).toBe("BAD_ARGS");
 
     // G2-M3: without repoRoot, non-canonical candidateSha (4-6 hex, uppercase 40 hex, 41 hex, non-hex) -> 400 BAD_ARGS
     for (const badSha of ["abcdef", "A".repeat(40), "a".repeat(41), "not-a-sha"]) {
@@ -1319,6 +1420,19 @@ describe("Gitee live e2e fixes & agy review hardening (G-B1..G-S4)", () => {
     expect(errMsg).not.toContain("bot:topsecret");
     expect(errMsg).not.toContain("tok123");
     expect(errMsg).not.toContain("abcdef123456");
+
+    // G3-S4: a 4xx body echoing raw base64(token) is redacted at the adapter and keeps its 4xx status
+    const rawTok = "gitee_tok_9f8e7d6c5b";
+    const rawB64 = Buffer.from(rawTok, "utf8").toString("base64");
+    const echoGitee = createLiveGiteeAdapter({
+      owner: "acme", repo: "shop",
+      fetch: (async () => new Response(JSON.stringify({ message: `bad credential ${rawB64}` }), { status: 422 })) as typeof fetch,
+    });
+    const echoErr = await echoGitee
+      .createPullRequest({ title: "t", branch: "ll/echo", candidateSha: goodSha, idemKey: "k-echo", now: 0, token: rawTok, world: db })
+      .catch((e) => e);
+    expect(echoErr).toMatchObject({ code: "GITEE_ERROR", status: 422 });
+    expect(echoErr.message).not.toContain(rawB64);
     expect(db.beginExternal("sre-dup:non-dup", 0).kind).toBe("fresh");
 
     // G-M2 & G2-M2 direct redaction check (single-segment URL token@, lowercase %xx encoding, JSON Authorization)
@@ -1351,11 +1465,13 @@ describe("Gitee live e2e fixes & agy review hardening (G-B1..G-S4)", () => {
         { name: "leak_b64_custom", domain: "tech", risk: "read", required: [], handler: () => ({ out: `prefix ${vB64Custom} suffix` }) },
         { name: "leak_b64_raw", domain: "tech", risk: "read", required: [], handler: () => ({ out: vB64Raw }) },
         { name: "leak_enc_lower", domain: "tech", risk: "read", required: [], handler: () => ({ out: encodeURIComponent(vSecret).toLowerCase() }) },
-        { name: "leak_auth", domain: "tech", risk: "read", required: [], handler: () => ({ out: "Authorization: Bearer some_leaked_token_value" }) },
-        { name: "leak_auth_json", domain: "tech", risk: "read", required: [], handler: () => ({ Authorization: "Bearer json_leaked_token_value" }) },
+        { name: "leak_auth", domain: "tech", risk: "read", required: [], handler: () => ({ out: "Authorization: Bearer sk_live_9f8e7d6c5b4a3210" }) },
+        { name: "leak_auth_json", domain: "tech", risk: "read", required: [], handler: () => ({ Authorization: "Bearer json_leaked_7d6c5b4a3210" }) },
+        { name: "leak_auth_escaped", domain: "tech", risk: "read", required: [], handler: () => ({ message: '{"Authorization":"Bearer secret_token_123abc456def"}' }) },
+        { name: "benign_pr_title", domain: "tech", risk: "read", required: [], handler: () => ({ prs: [{ title: "Fix Authorization: Bearer middleware" }, { title: "Support Authorization: Basic authentication" }], doc: "Authorization: Bearer your_token_here" }) },
       ],
     });
-    for (const tool of ["leak_b64", "leak_b64_custom", "leak_b64_raw", "leak_enc_lower", "leak_auth", "leak_auth_json"]) {
+    for (const tool of ["leak_b64", "leak_b64_custom", "leak_b64_raw", "leak_enc_lower", "leak_auth", "leak_auth_json", "leak_auth_escaped"]) {
       const r = await leakApp.request(`/v1/tools/${tool}`, {
         method: "POST",
         headers: { "content-type": "application/json", authorization: "Bearer tok", "x-task-id": "sre-leak" },
@@ -1364,6 +1480,17 @@ describe("Gitee live e2e fixes & agy review hardening (G-B1..G-S4)", () => {
       expect(r.status).toBe(500);
       expect((await r.json()).error.code).toBe("SECRET_LEAK_BLOCKED");
     }
+    // G3-M3: prose mentioning Authorization headers (PR titles, docs placeholders) is not a leak
+    const benign = await leakApp.request("/v1/tools/benign_pr_title", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer tok", "x-task-id": "sre-leak" },
+      body: JSON.stringify({ args: {} }),
+    });
+    expect(benign.status).toBe(200);
+    expect((await benign.json()).result.prs[0].title).toBe("Fix Authorization: Bearer middleware");
+    // redactSecrets also scrubs escaped-JSON Authorization values embedded in strings
+    const escaped = redactSecrets(JSON.stringify({ m: '{"Authorization":"Bearer secret_token_123abc456def"}' }), []);
+    expect(escaped).not.toContain("secret_token_123abc456def");
   });
 
   it("merge handles GET 401/403 as 4xx, 405 reason, autoApprovePr re-checks head.sha & preserves intent after partial write (G-M4)", async () => {

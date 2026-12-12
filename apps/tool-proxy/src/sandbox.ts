@@ -186,6 +186,8 @@ export interface SandboxDriverResult {
   candidateSha: string;
   /** Commit the sandbox started from (host-resolved). */
   baseSha?: string;
+  /** Remote branch the base commit was synced from (remote-sync mode only). */
+  baseBranch?: string;
   changedFiles: string[];
   diffSummary: string;
   checksSummary: string;
@@ -364,11 +366,20 @@ export function assertSafeBranchPrefix(prefix: string): string {
   return prefix;
 }
 
+/** Returns the commit SHA from `git ls-remote` output matching `expectedRef` exactly (avoids suffix tail-matching). */
+export function lsRemoteExactRefSha(stdout: string, expectedRef: string): string | undefined {
+  for (const line of stdout.split(/\r?\n/)) {
+    const [sha, ref] = line.split("\t");
+    if (ref?.trim() === expectedRef && sha && /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(sha.trim())) {
+      return sha.trim().toLowerCase();
+    }
+  }
+  return undefined;
+}
+
 /** Checks whether `git ls-remote` output contains an exact match for `expectedRef` (avoids tail-suffix matching). */
 export function lsRemoteHasExactRef(stdout: string, expectedRef: string): boolean {
-  return stdout
-    .split(/\r?\n/)
-    .some((line) => line.split("\t")[1]?.trim() === expectedRef);
+  return lsRemoteExactRefSha(stdout, expectedRef) !== undefined;
 }
 
 const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -407,8 +418,8 @@ export function redactSecrets(text: string, secrets: readonly string[]): string 
   // Scrub both user:pass@ and single-segment token@ URL userinfo.
   out = out.replace(/(https?:\/\/)([^/\s@]+)@/gi, "$1[redacted]@");
   out = out.replace(/([?&](?:access_token|private_token|token)=)[^&\s"'<>]+/gi, "$1[redacted]");
-  // Cover both plain headers (Authorization: Bearer ...) and JSON pairs ("Authorization":"Bearer ...").
-  out = out.replace(/(\bAuthorization"?\s*:\s*"?(?:Basic|Bearer)\s+)[^\s"',}\]]+/gi, "$1[redacted]");
+  // Cover plain headers (Authorization: Bearer ...), JSON ("Authorization":"Bearer ..."), and escaped JSON inside strings (\"Authorization\":\"Bearer ...\").
+  out = out.replace(/(\bAuthorization(?:\\?["'])?\s*:\s*(?:\\?["'])?(?:Basic|Bearer)\s+)[^\s"',}\\]+/gi, "$1[redacted]");
   return out;
 }
 
@@ -684,8 +695,14 @@ export function createDockerSandboxDriver(opts: DockerSandboxOptions): SandboxDr
   }
 
   async function collect(id: string, input: SandboxRunInput): Promise<SandboxDriverResult> {
-    const inspect = await must("docker", ["inspect", "-f", '{{index .Config.Labels "ll.base"}}', id]);
-    const baseSha = inspect.stdout.trim();
+    const inspect = await must("docker", ["inspect", "-f", '{{index .Config.Labels "ll.base"}} {{index .Config.Labels "ll.branch"}}', id]);
+    const [baseSha = "", branchLabel] = inspect.stdout.trim().split(/\s+/);
+    let baseBranch: string | undefined;
+    try {
+      baseBranch = branchLabel ? assertSafeBranchName(branchLabel) : undefined;
+    } catch {
+      baseBranch = undefined;
+    }
     if (!/^[0-9a-f]{40,64}$/.test(baseSha)) throw new ToolError("SANDBOX_HOST_ERROR", "sandbox container has no base commit label", 502);
 
     const waited = await exec("docker", ["wait", id], { timeoutMs });
@@ -749,6 +766,7 @@ export function createDockerSandboxDriver(opts: DockerSandboxOptions): SandboxDr
       containerId: id,
       candidateSha,
       baseSha,
+      ...(baseBranch ? { baseBranch } : {}),
       changedFiles,
       diffSummary,
       checksSummary,
@@ -780,6 +798,7 @@ export function createDockerSandboxDriver(opts: DockerSandboxOptions): SandboxDr
       };
 
       let baseSha: string;
+      let baseBranch: string | undefined;
       if (opts.remoteSync) {
         // Validate base_ref before hitting the remote so bad inputs fail fast with 400.
         let branchToSync: string;
@@ -793,10 +812,10 @@ export function createDockerSandboxDriver(opts: DockerSandboxOptions): SandboxDr
               400,
             );
           }
-          if (rawRef.startsWith("refs/") || rawRef.startsWith("origin/") || /^[0-9a-f]{4,64}$/i.test(rawRef)) {
+          if (/^(?:refs|origin|tags|heads|remotes)\//.test(rawRef) || /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(rawRef)) {
             throw new ToolError(
               "BAD_ARGS",
-              `base_ref ${JSON.stringify(rawRef)} must be an explicit branch name in remote-sync mode (not a SHA, tag, or full ref)`,
+              `base_ref ${JSON.stringify(rawRef)} must be an explicit branch name in remote-sync mode (not a SHA, tag, or ref prefix)`,
               400,
             );
           }
@@ -860,7 +879,25 @@ export function createDockerSandboxDriver(opts: DockerSandboxOptions): SandboxDr
         if (!resolved) {
           throw new ToolError("BAD_ARGS", `remote branch ${JSON.stringify(branchToSync)} not found on origin`, 400);
         }
+        // Reject 4..39-char hex names that actually match an existing commit OID in the repo (abbreviated SHA collision),
+        // while allowing legitimate numeric/hex branch names such as "2026", "cafe", or "20261211" (G3-S2).
+        if (input.baseRef !== undefined && /^[0-9a-f]{4,39}$/i.test(branchToSync)) {
+          const dis = await exec("git", [...hardenedGit, "rev-parse", `--disambiguate=${branchToSync}`]);
+          if (dis.code === 0) {
+            const oids = dis.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+            for (const oid of oids) {
+              if (await tryResolve(`${oid}^{commit}`)) {
+                throw new ToolError(
+                  "BAD_ARGS",
+                  `base_ref ${JSON.stringify(branchToSync)} collides with a commit SHA; pass a non-ambiguous branch name`,
+                  400,
+                );
+              }
+            }
+          }
+        }
         baseSha = resolved;
+        baseBranch = branchToSync;
       } else {
         const ref = assertSafeBaseRef(input.baseRef ?? "HEAD");
         baseSha = (await git(["rev-parse", "--verify", "--quiet", "--end-of-options", `${ref}^{commit}`])).stdout.trim();
@@ -874,6 +911,7 @@ export function createDockerSandboxDriver(opts: DockerSandboxOptions): SandboxDr
       await must("docker", [
         "create", "--name", id,
         "--label", "ll.sandbox=1", "--label", `ll.base=${baseSha}`,
+        ...(baseBranch ? ["--label", `ll.branch=${baseBranch}`] : []),
         "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
         "--user", user,
         "--memory", opts.memory ?? "2g", "--cpus", opts.cpus ?? "2", "--pids-limit", String(opts.pidsLimit ?? 256),

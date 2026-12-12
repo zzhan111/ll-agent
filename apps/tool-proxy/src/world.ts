@@ -61,7 +61,7 @@ export class ProxyDb {
     return (rows as any[]).map((r) => ({ ...r, payload: JSON.parse(r.payload) }));
   }
   /** Host-verified result of a finished sandbox job for this task and candidate SHA. */
-  sandboxEvidence(taskId: string, candidateSha: string): { changedFiles: string[]; checks: { summary: string; rounds: number } | null; diffSummary: string | null; baseSha: string | null } | undefined {
+  sandboxEvidence(taskId: string, candidateSha: string): { changedFiles: string[]; checks: { summary: string; rounds: number } | null; diffSummary: string | null; baseSha: string | null; baseBranch: string | null } | undefined {
     const r = this.db
       .prepare("SELECT changed_files, checks_json, result_json FROM sandbox_jobs WHERE task_id=? AND candidate_sha=? AND status='DONE' ORDER BY finished_at DESC LIMIT 1")
       .get(taskId, candidateSha) as any;
@@ -72,6 +72,7 @@ export class ProxyDb {
       checks: r.checks_json ? JSON.parse(r.checks_json) : null,
       diffSummary: res.diffSummary ?? null,
       baseSha: res.baseSha ?? null,
+      baseBranch: typeof res.baseBranch === "string" ? res.baseBranch : null,
     };
   }
   log(at: number, caller: string | null, tool: string | null, taskId: string | null, outcome: string, detail?: unknown) {
