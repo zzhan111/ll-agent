@@ -43,28 +43,34 @@ function runVitest(pkg, tmp) {
   const bin = join(ROOT, pkg.dir, "node_modules", ".bin", "vitest");
   const outFile = join(tmp, pkg.name.replace(/[^a-z0-9]+/gi, "_") + ".json");
   return new Promise((resolve) => {
-    const p = spawn(bin, ["run", "--reporter=json", `--outputFile=${outFile}`], { cwd: join(ROOT, pkg.dir), stdio: ["ignore", "ignore", "pipe"], env: { ...process.env, NO_COLOR: "1", CI: "1" } });
+    // JSON goes to the file; the default reporter's text (hook errors, unhandled rejections) is kept for failure logs.
+    const p = spawn(bin, ["run", "--reporter=json", `--outputFile.json=${outFile}`, "--reporter=default"], { cwd: join(ROOT, pkg.dir), stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, NO_COLOR: "1", CI: "1" } });
     let err = "";
-    p.stderr.on("data", (d) => (err += d));
+    let out = "";
+    const keep = (buf, d) => (buf + d).slice(-20_000);
+    p.stdout.on("data", (d) => (out = keep(out, d)));
+    p.stderr.on("data", (d) => (err = keep(err, d)));
     p.on("close", (code) => {
-      if (!existsSync(outFile)) return resolve({ ran: true, exitCode: code, error: `vitest 没有产出 JSON（exit ${code}）：${err.slice(-2000)}`, total: 0, passed: 0, failed: 0, skipped: 0, files: 0, assertions: [], suiteErrors: [] });
+      const logTail = `${out}\n${err}`.trim().slice(-4000);
+      if (!existsSync(outFile)) return resolve({ ran: true, exitCode: code, error: `vitest 没有产出 JSON（exit ${code}）：${err.slice(-2000)}`, total: 0, passed: 0, failed: 0, skipped: 0, files: 0, assertions: [], suiteErrors: [], logTail });
       let j;
       try {
         j = JSON.parse(readFileSync(outFile, "utf8"));
       } catch (parseErr) {
-        return resolve({ ran: true, exitCode: code, error: `vitest JSON 解析失败（exit ${code}）：${String(parseErr)}`, total: 0, passed: 0, failed: 0, skipped: 0, files: 0, assertions: [], suiteErrors: [] });
+        return resolve({ ran: true, exitCode: code, error: `vitest JSON 解析失败（exit ${code}）：${String(parseErr)}`, total: 0, passed: 0, failed: 0, skipped: 0, files: 0, assertions: [], suiteErrors: [], logTail });
       }
       const assertions = (j.testResults ?? []).flatMap((f) => (f.assertionResults ?? []).map((a) => ({
         fullName: a.fullName ?? [...(a.ancestorTitles ?? []), a.title].join(" "),
         status: a.status, file: f.name.replace(ROOT + "/", ""), failureMessages: a.failureMessages ?? [],
       })));
       const suiteErrors = (j.testResults ?? [])
-        .filter((f) => f.status === "failed" && ((f.assertionResults?.length ?? 0) === 0 || (f.message && !f.assertionResults?.some((a) => a.status === "failed"))))
-        .map((f) => `${f.name.replace(ROOT + "/", "")}: ${f.message || "suite failed without assertions"}`);
+        // Includes beforeAll/afterAll failures, which mark the file failed with an empty message and no failed assertion.
+        .filter((f) => f.status === "failed" && !f.assertionResults?.some((a) => a.status === "failed"))
+        .map((f) => `${f.name.replace(ROOT + "/", "")}: ${f.message || "suite failed outside any test (hook error); see vitest output below"}`);
       resolve({
         ran: true, exitCode: code, success: j.success !== false, total: j.numTotalTests ?? 0, passed: j.numPassedTests ?? 0, failed: j.numFailedTests ?? 0,
         skipped: (j.numPendingTests ?? 0) + (j.numTodoTests ?? 0), files: (j.testResults ?? []).length, assertions,
-        suiteErrors,
+        suiteErrors, logTail,
       });
     });
   });
@@ -153,6 +159,7 @@ for (const p of pkgStats) {
     const detail = (a.failureMessages ?? []).join("\n").trim().slice(0, 600);
     log(c.red(`    [FAIL] ${a.file} > ${a.fullName}${detail ? `\n      ${detail.replace(/\n/g, "\n      ")}` : ""}`));
   }
+  if (hasPkgTestFailure(t) && t.logTail) log(c.dim(`    ---- vitest 输出尾部 ----\n      ${t.logTail.split("\n").slice(-60).join("\n      ")}`));
 }
 
 // test 类不变量

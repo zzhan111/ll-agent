@@ -4,6 +4,7 @@ import {
   defaultExec,
   deriveGiteeGitUrl,
   gitRemoteAuthEnv,
+  isProtectedPath,
   lsRemoteExactRefSha,
   redactSecrets,
   summarizeStderr,
@@ -36,6 +37,15 @@ export interface GiteeAdapter {
     token: string;
     world: ProxyDb;
   }): Promise<{ merged: boolean; prNumber: number; candidateSha: string }>;
+  /**
+   * Live mode with a local sandbox repo only: the same base checks `git_create_pr` runs before pushing (sandbox base
+   * branch, ancestry, simulated merge into the current remote base). Returns the paths the merge would change.
+   */
+  previewCandidate?(o: { candidateSha: string; base: string; taskId: string; token: string; world: ProxyDb }): Promise<{
+    base: string;
+    baseSha: string;
+    paths: string[];
+  }>;
 }
 
 export function createFixtureGiteeAdapter(): GiteeAdapter {
@@ -222,15 +232,22 @@ export function createLiveGiteeAdapter(opts: LiveGiteeOptions): GiteeAdapter {
     return [token, Buffer.from(token, "utf8").toString("base64"), Buffer.from(`${user}:${token}`, "utf8").toString("base64")];
   };
 
-  async function pushCandidate(
-    candidateSha: string,
-    branch: string,
-    baseName: string,
-    token: string,
-    world: ProxyDb,
-    taskId?: string,
-  ): Promise<void> {
-    if (!opts.repoRoot) return;
+  const baseGitArgs = (repoRoot: string) => [
+    "-c", "safe.directory=*", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+    "-c", "core.excludesFile=/dev/null", "-c", "core.autocrlf=false", "-c", "gc.auto=0",
+    "-C", repoRoot,
+  ];
+
+  /**
+   * Binds a sandbox candidate to the PR target branch before anything is pushed (G3-M4, G4-M1):
+   * - the sandbox must have been built from `baseName` itself (recorded host-side as baseBranch);
+   * - its base commit must be the current remote tip of `baseName` or an ancestor of it;
+   * - when the tip moved on, `git merge-tree` simulates the merge (rename detection included) and every path the merge
+   *   changes relative to the tip must be one the host fence already verified, and none may be protected.
+   * Returns the paths the PR would change against the current tip.
+   */
+  async function verifyCandidate(candidateSha: string, baseName: string, token: string, world: ProxyDb, taskId?: string) {
+    const repoRoot = opts.repoRoot!;
     if (!FULL_SHA_RE.test(candidateSha)) {
       throw new ToolError("BAD_ARGS", `candidateSha must be a full 40- or 64-character lowercase hex SHA, got ${JSON.stringify(candidateSha)}`, 400);
     }
@@ -242,50 +259,45 @@ export function createLiveGiteeAdapter(opts: LiveGiteeOptions): GiteeAdapter {
         403,
       );
     }
-    const baseGit = [
-      "-c", "safe.directory=*", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
-      "-c", "core.excludesFile=/dev/null", "-c", "core.autocrlf=false", "-c", "gc.auto=0",
-      "-C", opts.repoRoot,
-    ];
+    const baseGit = baseGitArgs(repoRoot);
     const resolved = await exec("git", [...baseGit, "rev-parse", "--verify", "--quiet", "--end-of-options", `${candidateSha}^{commit}`]);
     if (resolved.code !== 0 || resolved.stdout.trim() !== candidateSha) {
       throw new ToolError("CANDIDATE_NOT_FOUND", `candidate commit ${candidateSha} not found in local sandbox repo`, 400);
     }
     const { env: authEnv, secrets } = gitRemoteAuthEnv(gitRemoteUrl, token, opts.gitUsername);
+    const hostFail = (what: string, r: { code: number; stderr: string; timedOut?: boolean }) =>
+      r.timedOut
+        ? new ToolError("GIT_PUSH_FAILED", `${what} timed out`, 504)
+        : new ToolError("GIT_PUSH_FAILED", `${what} failed (${r.code}): ${summarizeStderr(redactSecrets(r.stderr, secrets), 300)}`, 502);
 
-    // Verify the target base branch exists on remote and get its exact commit SHA before pushing anything.
+    // Exact commit of the remote target branch (exact ref match, no suffix tail-matching).
     const lsBase = await exec("git", [...baseGit, "ls-remote", "--heads", "--", gitRemoteUrl, `refs/heads/${baseName}`], {
       env: authEnv,
       timeoutMs: 60_000,
     });
-    if (lsBase.timedOut) {
-      throw new ToolError("GIT_PUSH_FAILED", `git ls-remote for base ${baseName} timed out`, 504);
-    }
-    if (lsBase.code !== 0) {
-      const msg = summarizeStderr(redactSecrets(lsBase.stderr, secrets), 300);
-      throw new ToolError("GIT_PUSH_FAILED", `git ls-remote for base ${baseName} failed (${lsBase.code}): ${msg}`, 502);
-    }
+    if (lsBase.timedOut || lsBase.code !== 0) throw hostFail(`git ls-remote for base ${baseName}`, lsBase);
     const remoteBaseSha = lsRemoteExactRefSha(lsBase.stdout, `refs/heads/${baseName}`);
     if (!remoteBaseSha) {
       throw new ToolError("BAD_ARGS", `target base branch ${JSON.stringify(baseName)} does not exist on remote`, 400);
     }
+    if (ev.baseBranch !== baseName) {
+      throw new ToolError(
+        "BASE_MISMATCH",
+        `sandbox was built from ${ev.baseBranch ? `branch ${JSON.stringify(ev.baseBranch)}` : "an unrecorded base branch"}, not the PR target ${JSON.stringify(baseName)}; rerun sandbox_run_blueprint with base_ref ${JSON.stringify(baseName)}`,
+        403,
+      );
+    }
+    if (ev.baseSha === remoteBaseSha) return { baseSha: remoteBaseSha, paths: [...ev.changedFiles], authEnv, secrets, baseGit };
 
-    // G3-M4: ensure the sandbox baseSha is equal to or an ancestor of remote refs/heads/<baseName>
-    // so an untrusted host cannot run the sandbox on an unrelated non-protected branch and open a PR into master.
+    // Objects only: no ref, no FETCH_HEAD, so this never races sandbox fetches on refs/remotes/origin/* (G4-S3).
     const haveBase = await exec("git", [...baseGit, "rev-parse", "--verify", "--quiet", "--end-of-options", `${remoteBaseSha}^{commit}`]);
     if (haveBase.code !== 0 || haveBase.stdout.trim() !== remoteBaseSha) {
       const fetchedBase = await exec(
         "git",
-        [...baseGit, "fetch", "--no-tags", "--no-recurse-submodules", "--", gitRemoteUrl, `+refs/heads/${baseName}:refs/remotes/origin/${baseName}`],
+        [...baseGit, "fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--", gitRemoteUrl, `refs/heads/${baseName}`],
         { env: authEnv, timeoutMs: 60_000 },
       );
-      if (fetchedBase.timedOut) {
-        throw new ToolError("GIT_PUSH_FAILED", `git fetch for base ${baseName} timed out`, 504);
-      }
-      if (fetchedBase.code !== 0) {
-        const msg = summarizeStderr(redactSecrets(fetchedBase.stderr, secrets), 300);
-        throw new ToolError("GIT_PUSH_FAILED", `git fetch for base ${baseName} failed (${fetchedBase.code}): ${msg}`, 502);
-      }
+      if (fetchedBase.timedOut || fetchedBase.code !== 0) throw hostFail(`git fetch for base ${baseName}`, fetchedBase);
     }
     const isAncestor = await exec("git", [...baseGit, "merge-base", "--is-ancestor", "--", ev.baseSha, remoteBaseSha]);
     if (isAncestor.code === 1) {
@@ -295,11 +307,40 @@ export function createLiveGiteeAdapter(opts: LiveGiteeOptions): GiteeAdapter {
         403,
       );
     }
-    if (isAncestor.code !== 0) {
-      const msg = summarizeStderr(redactSecrets(isAncestor.stderr, secrets), 300);
-      throw new ToolError("GIT_PUSH_FAILED", `git merge-base check failed (${isAncestor.code}): ${msg}`, 502);
-    }
+    if (isAncestor.code !== 0) throw hostFail("git merge-base check", isAncestor);
 
+    // Simulate the merge into the current tip; renames on the base side can move the sandbox edit to another path (G4-M1).
+    const merged = await exec("git", [...baseGit, "merge-tree", "--write-tree", "--no-messages", remoteBaseSha, candidateSha], { timeoutMs: 60_000 });
+    if (merged.code === 1) {
+      throw new ToolError("BASE_MISMATCH", `candidate ${candidateSha.slice(0, 12)} conflicts with ${JSON.stringify(baseName)} (${remoteBaseSha.slice(0, 12)})`, 409);
+    }
+    const mergedTree = merged.stdout.split(/\r?\n/)[0]?.trim() ?? "";
+    if (merged.timedOut || merged.code !== 0 || !FULL_SHA_RE.test(mergedTree)) throw hostFail("git merge-tree", merged);
+    const diff = await exec("git", [...baseGit, "diff-tree", "-r", "--name-only", "--no-renames", "-z", remoteBaseSha, mergedTree]);
+    if (diff.timedOut || diff.code !== 0) throw hostFail("git diff-tree", diff);
+    const paths = diff.stdout.split("\0").filter(Boolean);
+    const verified = new Set(ev.changedFiles);
+    const bad = paths.filter((p) => !verified.has(p) || isProtectedPath(p));
+    if (bad.length) {
+      throw new ToolError(
+        "BASE_MISMATCH",
+        `merging into ${JSON.stringify(baseName)} would change paths the sandbox fence never verified: ${bad.slice(0, 10).join(", ")}`,
+        403,
+      );
+    }
+    return { baseSha: remoteBaseSha, paths, authEnv, secrets, baseGit };
+  }
+
+  async function pushCandidate(
+    candidateSha: string,
+    branch: string,
+    baseName: string,
+    token: string,
+    world: ProxyDb,
+    taskId?: string,
+  ): Promise<void> {
+    if (!opts.repoRoot) return;
+    const { authEnv, secrets, baseGit } = await verifyCandidate(candidateSha, baseName, token, world, taskId);
     const pushed = await exec(
       "git",
       [...baseGit, "push", "--porcelain", "--no-follow-tags", "--", gitRemoteUrl, `${candidateSha}:refs/heads/${branch}`],
@@ -310,9 +351,11 @@ export function createLiveGiteeAdapter(opts: LiveGiteeOptions): GiteeAdapter {
     }
     if (pushed.code !== 0) {
       // Classify on git's own porcelain lines; redact BEFORE truncating anything returned to the caller (G-M1, G3-M2).
+      // The porcelain `!` lines carry the rejection reason, so they lead the summary (G4-S2).
       const fullStdout = redactSecrets(pushed.stdout, secrets);
       const fullStderr = redactSecrets(pushed.stderr, secrets);
-      const summary = summarizeStderr(fullStderr || fullStdout, 300);
+      const statusLines = fullStdout.split(/\r?\n/).filter((l) => l.startsWith("!\t")).map((l) => l.replace(/\t/g, " "));
+      const summary = summarizeStderr([...statusLines, fullStderr].filter(Boolean).join("\n") || fullStdout, 300);
       if (isPorcelainRefRejected(pushed.stdout, pushed.stderr, pushed.code, branch)) {
         // Definitive porcelain refusal for the target ref with zero updates written: release external_intents.
         throw new ToolError("GIT_PUSH_REJECTED", `git push to ${branch} rejected: ${summary}`, 409, false, false);
@@ -334,6 +377,15 @@ export function createLiveGiteeAdapter(opts: LiveGiteeOptions): GiteeAdapter {
   }
 
   return {
+    ...(opts.repoRoot
+      ? {
+          async previewCandidate({ candidateSha, base, taskId, token, world }: { candidateSha: string; base: string; taskId: string; token: string; world: ProxyDb }) {
+            const baseName = assertSafeBranchName(base);
+            const { baseSha, paths } = await verifyCandidate(candidateSha, baseName, token, world, taskId);
+            return { base: baseName, baseSha, paths };
+          },
+        }
+      : {}),
     async listPullRequests({ branch, token }) {
       const q = new URLSearchParams({ state: "open" });
       if (branch) q.set("head", branch);

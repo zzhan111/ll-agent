@@ -86,6 +86,13 @@ export function normalizeRepoPath(raw: unknown): string {
   return s;
 }
 
+const PROTECTED_REGEXES = PROTECTED_PATH_PATTERNS.map((p) => globToRegex(p, "i"));
+/** True when a repo-relative path matches a protected pattern (case-insensitive). */
+export function isProtectedPath(rawFile: string): boolean {
+  const file = normalizeRepoPath(rawFile);
+  return PROTECTED_REGEXES.some((rx) => rx.test(file));
+}
+
 export function assertOwnedPaths(changedFiles: string[], ownedPaths: string[]): void {
   if (!Array.isArray(ownedPaths) || ownedPaths.length === 0) {
     throw new ToolError("OWNED_PATHS_REQUIRED", "owned_paths must be a non-empty list", 400);
@@ -253,8 +260,11 @@ export type ExecFn = (cmd: string, args: string[], opts?: ExecOptions) => Promis
 /** Child processes get a minimal environment: the proxy's secrets never reach docker or git. */
 export function minimalExecEnv(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const k of ["PATH", "Path", "SystemRoot", "HOME", "USERPROFILE", "TMPDIR", "TEMP", "DOCKER_HOST", "DOCKER_CONFIG", "DOCKER_CONTEXT", "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY", "LANG"])
+  for (const k of ["PATH", "Path", "SystemRoot", "HOME", "USERPROFILE", "TMPDIR", "TEMP", "DOCKER_HOST", "DOCKER_CONFIG", "DOCKER_CONTEXT", "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY"])
     if (env[k]) out[k] = env[k]!;
+  // Untranslated output: classifiers match `fatal:`/`error:`, which a zh_CN git would print as `致命错误：` (G4-S2).
+  out.LC_ALL = "C";
+  out.LANGUAGE = "";
   return out;
 }
 
@@ -419,7 +429,8 @@ export function redactSecrets(text: string, secrets: readonly string[]): string 
   out = out.replace(/(https?:\/\/)([^/\s@]+)@/gi, "$1[redacted]@");
   out = out.replace(/([?&](?:access_token|private_token|token)=)[^&\s"'<>]+/gi, "$1[redacted]");
   // Cover plain headers (Authorization: Bearer ...), JSON ("Authorization":"Bearer ..."), and escaped JSON inside strings (\"Authorization\":\"Bearer ...\").
-  out = out.replace(/(\bAuthorization(?:\\?["'])?\s*:\s*(?:\\?["'])?(?:Basic|Bearer)\s+)[^\s"',}\\]+/gi, "$1[redacted]");
+  // Any value length, any escaping depth; stop at quotes, backslashes and closing brackets so `[... Bearer x]` keeps its `]` (G4-M2).
+  out = out.replace(/(\bAuthorization(?:\\*["'])?\s*:\s*(?:\\*["'])?(?:Basic|Bearer)\s+)(?!\[redacted\])[^\s"',}\]\\]+/gi, "$1[redacted]");
   return out;
 }
 
@@ -430,7 +441,7 @@ export function summarizeStderr(redacted: string, max = 300): string {
   const diag = trimmed
     .split(/\r?\n/)
     .map((l) => l.trim())
-    .filter((l) => /^(?:error:|fatal:|! \[|remote:)/i.test(l));
+    .filter((l) => /^(?:error:|fatal:|!\s|remote:)/i.test(l));
   const picked = diag.length ? diag.join(" | ") : trimmed;
   return picked.length <= max ? picked : picked.slice(-max);
 }
@@ -458,7 +469,7 @@ export function gitRemoteAuthEnv(
     GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null",
   };
   const secrets: string[] = [];
-  if (token) secrets.push(token);
+  if (token) secrets.push(token, Buffer.from(token, "utf8").toString("base64"));
 
   if (/^https?:\/\//i.test(remoteUrl)) {
     const u = new URL(remoteUrl);
@@ -812,7 +823,7 @@ export function createDockerSandboxDriver(opts: DockerSandboxOptions): SandboxDr
               400,
             );
           }
-          if (/^(?:refs|origin|tags|heads|remotes)\//.test(rawRef) || /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(rawRef)) {
+          if (/^(?:refs|origin|tags|heads|remotes)\//i.test(rawRef) || /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(rawRef)) {
             throw new ToolError(
               "BAD_ARGS",
               `base_ref ${JSON.stringify(rawRef)} must be an explicit branch name in remote-sync mode (not a SHA, tag, or ref prefix)`,
@@ -882,17 +893,29 @@ export function createDockerSandboxDriver(opts: DockerSandboxOptions): SandboxDr
         // Reject 4..39-char hex names that actually match an existing commit OID in the repo (abbreviated SHA collision),
         // while allowing legitimate numeric/hex branch names such as "2026", "cafe", or "20261211" (G3-S2).
         if (input.baseRef !== undefined && /^[0-9a-f]{4,39}$/i.test(branchToSync)) {
-          const dis = await exec("git", [...hardenedGit, "rev-parse", `--disambiguate=${branchToSync}`]);
-          if (dis.code === 0) {
-            const oids = dis.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-            for (const oid of oids) {
-              if (await tryResolve(`${oid}^{commit}`)) {
-                throw new ToolError(
-                  "BAD_ARGS",
-                  `base_ref ${JSON.stringify(branchToSync)} collides with a commit SHA; pass a non-ambiguous branch name`,
-                  400,
-                );
-              }
+          // Fail closed: if git cannot answer, the name is refused rather than trusted (G4-M3).
+          const dis = await exec("git", [...hardenedGit, "rev-parse", `--disambiguate=${branchToSync}`], { timeoutMs: 30_000 });
+          if (dis.timedOut) throw new ToolError("SANDBOX_TIMEOUT", "git rev-parse --disambiguate timed out", 504, true);
+          if (dis.code !== 0) {
+            throw new ToolError("SANDBOX_HOST_ERROR", `git rev-parse --disambiguate failed (${dis.code}): ${summarizeStderr(dis.stderr, 300)}`, 502, true);
+          }
+          const oids = dis.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+          if (oids.length) {
+            // One subprocess for every candidate object instead of one rev-parse per OID.
+            const types = await exec("git", [...hardenedGit, "cat-file", "--batch-check=%(objecttype)"], {
+              input: Buffer.from(oids.map((o) => `${o}^{commit}`).join("\n") + "\n"),
+              timeoutMs: 30_000,
+            });
+            if (types.timedOut) throw new ToolError("SANDBOX_TIMEOUT", "git cat-file timed out", 504, true);
+            if (types.code !== 0) {
+              throw new ToolError("SANDBOX_HOST_ERROR", `git cat-file failed (${types.code}): ${summarizeStderr(types.stderr, 300)}`, 502, true);
+            }
+            if (types.stdout.split(/\r?\n/).some((l) => l.trim() === "commit")) {
+              throw new ToolError(
+                "BAD_ARGS",
+                `base_ref ${JSON.stringify(branchToSync)} collides with a commit SHA; pass a non-ambiguous branch name`,
+                400,
+              );
             }
           }
         }

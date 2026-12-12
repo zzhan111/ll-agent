@@ -502,10 +502,15 @@ export function createGatewayRuntime(cfg: GatewayConfig) {
    * host saw change, checks it recorded), never from tool args the model wrote. Proxy unreachable -> throws,
    * so the push fails and the kernel retries.
    */
-  async function machineFacts(domain: Domain, taskId: string, args: unknown): Promise<{ facts: MachineFacts; giteeAutoApprovePr: boolean }> {
-    const sha = args && typeof args === "object" ? (args as Record<string, unknown>).candidateSha : undefined;
+  async function machineFacts(domain: Domain, taskId: string, tool: string, args: unknown): Promise<{ facts: MachineFacts; giteeAutoApprovePr: boolean }> {
+    const a = (args && typeof args === "object" ? args : {}) as Record<string, unknown>;
+    const sha = a.candidateSha;
     if (typeof sha !== "string" || !sha) return { facts: NO_MACHINE_FACTS, giteeAutoApprovePr: false };
-    const r = await callJson(`${trim(cfg.proxyUrls[domain])}/v1/_sandbox/${encodeURIComponent(taskId)}/${encodeURIComponent(sha)}`, {
+    // The tool name comes from the outbox row, never from the (untrusted) args (G4-M1). The proxy refuses a
+    // non-string base for git_create_pr, so the target branch shown here is the one the PR is opened against.
+    const targetBase = tool === "git_create_pr" ? (typeof a.base === "string" && a.base ? a.base : "master") : null;
+    const q = targetBase ? `?base=${encodeURIComponent(targetBase)}` : "";
+    const r = await callJson(`${trim(cfg.proxyUrls[domain])}/v1/_sandbox/${encodeURIComponent(taskId)}/${encodeURIComponent(sha)}${q}`, {
       headers: { authorization: `Bearer ${cfg.adminToken}` },
     });
     if (r.status === 404) {
@@ -517,17 +522,18 @@ export function createGatewayRuntime(cfg: GatewayConfig) {
     if (r.status !== 200) throw new Error(`tool-proxy sandbox lookup ${r.status}`);
     const checks = r.body?.checks;
     const baseBranch = typeof r.body?.baseBranch === "string" ? r.body.baseBranch : null;
-    const a = args as Record<string, unknown>;
-    // git_create_pr targets `base` (default master). The proxy only pushes when the sandbox base commit is an ancestor of
-    // that branch, so the host-verified paths equal the PR's diff against it; say so when the branches differ (G3-M4).
-    const targetBase = a.pr_number !== undefined ? null : typeof a.base === "string" && a.base ? a.base : "master";
-    const baseNote = baseBranch && targetBase && baseBranch !== targetBase
-      ? `；⚠ 沙箱基线分支 ${baseBranch} 与 PR 目标分支 ${targetBase} 不同，代理推送前会核验基线提交是 ${targetBase} 的祖先，否则拒绝`
-      : "";
+    const preview = r.body?.mergePreview;
+    const previewPaths = Array.isArray(preview?.paths) ? preview.paths.map(String) : null;
+    const notes: string[] = [];
+    if (targetBase && baseBranch && baseBranch !== targetBase)
+      notes.push(`⚠ 沙箱基线分支 ${baseBranch} 与 PR 目标分支 ${targetBase} 不同，代理将拒绝推送`);
+    if (preview?.error) notes.push(`⚠ 代理核验合并到 ${targetBase} 未通过：${String(preview.error.message ?? preview.error.code).slice(0, 200)}`);
+    const baseNote = notes.map((n) => `；${n}`).join("");
     return {
       facts: {
         artifactHash: sha,
-        affectedPaths: Array.isArray(r.body?.changedFiles) ? r.body.changedFiles.map(String) : null,
+        // Prefer the simulated merge into the current target tip (renames followed) over the sandbox's own diff.
+        affectedPaths: previewPaths ?? (Array.isArray(r.body?.changedFiles) ? r.body.changedFiles.map(String) : null),
         checksSummary: checks ? `${String(checks.summary ?? "")}（${Number(checks.rounds)} 轮，proxy 记录）${baseNote}` : baseNote ? baseNote.slice(1) : null,
         rollbackHint: typeof r.body?.baseSha === "string"
           ? `git revert 该合并提交，或回到基线 ${baseBranch ? `${baseBranch}@` : ""}${r.body.baseSha.slice(0, 12)}`
@@ -614,7 +620,7 @@ export function createGatewayRuntime(cfg: GatewayConfig) {
     let autoApproveNotice = Boolean(cfg.giteeAutoApprovePr);
     if (!db.getApproval(ob.id)) {
       try {
-        const looked = await machineFacts(b.domain, b.taskId, ob.args);
+        const looked = await machineFacts(b.domain, b.taskId, ob.tool, ob.args);
         machine = looked.facts;
         autoApproveNotice = autoApproveNotice || looked.giteeAutoApprovePr;
       } catch (e) {

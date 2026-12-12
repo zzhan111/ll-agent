@@ -184,10 +184,12 @@ function gauges(m) {
   const maxLines = Math.max(...m.packages.map((p) => p.src.lines), 1);
   const maxTests = Math.max(...m.packages.map((p) => p.tests.total), 1);
   const rows = m.packages.map((p) => {
-    const t = p.tests, zero = t.total === 0, failed = t.failed > 0 || t.error;
+    const t = p.tests, zero = t.total === 0;
+    // Same rule as build.mjs --strict: suite/hook errors and a non-zero vitest exit count as failures.
+    const failed = Boolean(t.ran && (t.error || t.failed > 0 || (t.suiteErrors?.length ?? 0) > 0 || t.success === false || t.exitCode !== 0));
     const testCell = zero
       ? `<span class="zero">⚠ 0 个测试</span><div class="note">${esc(t.reason ?? t.error ?? "")}</div>`
-      : `<div class="barwrap"><div class="bar tests${failed ? " badbar" : ""}" style="width:${(t.total / maxTests) * 100}%"></div></div><span class="num">${t.passed}/${t.total}</span>${failed ? `<span class="failtxt">✘ ${t.failed} 失败</span>` : `<span class="oktxt">✔</span>`}`;
+      : `<div class="barwrap"><div class="bar tests${failed ? " badbar" : ""}" style="width:${(t.total / maxTests) * 100}%"></div></div><span class="num">${t.passed}/${t.total}</span>${failed ? `<span class="failtxt">✘ ${t.failed} 失败${t.suiteErrors?.length ? `，${t.suiteErrors.length} 套件错误` : ""}</span>` : `<span class="oktxt">✔</span>`}`;
     return `<tr class="${zero ? "rowzero" : ""}"><td><b>${esc(p.name)}</b><div class="note"><code>${esc(p.dir)}</code></div></td>
       <td class="tcell">${testCell}</td><td class="r">${t.files}</td>
       <td class="lcell"><div class="barwrap"><div class="bar lines" style="width:${(p.src.lines / maxLines) * 100}%"></div></div><span class="num">${p.src.lines}</span></td>

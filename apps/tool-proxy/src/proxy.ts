@@ -56,16 +56,14 @@ export interface ProxyConfig {
 const sha = (v: unknown) => createHash("sha256").update(canonicalJson(v)).digest("hex");
 
 /**
- * Generic T9 backstop for Authorization headers not derived from the vault. Accepts plain, JSON, and escaped-JSON
- * (`\"Authorization\":\"Bearer ...\"`) forms, but only flags credential-shaped values (16+ chars mixing letters and
- * digits) so prose such as a PR titled "Fix Authorization: Bearer middleware" is not blocked (G3-M3).
+ * Generic T9 backstop for Authorization headers not derived from the vault. Only applied to error responses, which
+ * echo upstream requests; normal results (PR titles, file contents, docs) rely on exact vault matching so prose such
+ * as "Fix Authorization: Bearer oauth2_middleware" is never blocked (G4-M2). Covers plain, JSON and any depth of
+ * escaped JSON, and any token of 8+ characters (letters-only Basic, `pat:...` tokens included).
  */
-const AUTH_HEADER_RE = /\bAuthorization(?:\\?["'])?\s*:\s*(?:\\?["'])?(?:Basic|Bearer)\s+([A-Za-z0-9+/_.=~-]+)/gi;
+const AUTH_HEADER_RE = /\bAuthorization(?:\\*["'])?\s*:\s*(?:\\*["'])?(?:Basic|Bearer)\s+(?!\[redacted\])([A-Za-z0-9+/_.=~:-]+)/gi;
 export function hasAuthorizationCredential(text: string): boolean {
-  for (const m of text.matchAll(AUTH_HEADER_RE)) {
-    const v = m[1]!;
-    if (v.length >= 16 && /[A-Za-z]/.test(v) && /\d/.test(v)) return true;
-  }
+  for (const m of text.matchAll(AUTH_HEADER_RE)) if (m[1]!.length >= 8) return true;
   return false;
 }
 
@@ -215,7 +213,7 @@ export function createProxyApp(cfg: ProxyConfig) {
           if (text.includes(Buffer.from(`${u}:${s}`, "utf8").toString("base64"))) return true;
         }
         return false;
-      }) || hasAuthorizationCredential(text);
+      }) || (status >= 400 && hasAuthorizationCredential(text));
     if (hasSecretLeak) {
       outcome = "SECRET_LEAK_BLOCKED";
       status = 500;
@@ -239,14 +237,29 @@ export function createProxyApp(cfg: ProxyConfig) {
   });
 
   // Gateway-only: the host-verified sandbox result behind an approval card (changed files, checks), never LLM text.
-  app.get("/v1/_sandbox/:taskId/:sha", (c) => {
+  // With ?base=<branch> (git_create_pr cards) and a live adapter, also returns the paths a merge into the current
+  // remote base would change, using the same checks the push runs (G4-M1).
+  app.get("/v1/_sandbox/:taskId/:sha", async (c) => {
     if (!tokenEquals(bearer(c), cfg.adminToken)) return err(c, 401, "UNAUTHENTICATED", "admin token required");
-    const ev = cfg.db.sandboxEvidence(c.req.param("taskId"), c.req.param("sha"));
+    const taskId = c.req.param("taskId");
+    const candidateSha = c.req.param("sha");
+    const ev = cfg.db.sandboxEvidence(taskId, candidateSha);
     const giteeAutoApprovePr = Boolean(cfg.giteeAutoApprovePr);
     if (!ev) {
       return c.json({ ok: false, error: { code: "NOT_FOUND", message: "no finished sandbox job for this task and sha" }, giteeAutoApprovePr }, 404);
     }
-    return c.json({ ok: true, ...ev, giteeAutoApprovePr });
+    const base = c.req.query("base");
+    let mergePreview: { base: string; baseSha: string; paths: string[] } | { base: string; error: { code: string; message: string } } | undefined;
+    if (base && cfg.gitee?.previewCandidate) {
+      try {
+        mergePreview = await cfg.gitee.previewCandidate({ candidateSha, base, taskId, token: vault.get("GIT_TOKEN"), world: cfg.db });
+      } catch (e) {
+        if (!(e instanceof ToolError)) throw e;
+        if (e.status >= 500) return err(c, e.status as any, e.code, e.message);
+        mergePreview = { base, error: { code: e.code, message: e.message } };
+      }
+    }
+    return c.json({ ok: true, ...ev, ...(mergePreview ? { mergePreview } : {}), giteeAutoApprovePr });
   });
 
   return app;

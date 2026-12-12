@@ -135,6 +135,7 @@ export const TECH_TOOLS: ProxyTool[] = [
     handler: async (a, c) => {
       const token = c.vault.get("GIT_TOKEN"); // the proxy authenticates; the host never sees the token
       need(c.idempotencyKey, "IDEMPOTENCY_REQUIRED", "git_create_pr needs an Idempotency-Key");
+      need(a.base === undefined || a.base === null || typeof a.base === "string", "BAD_ARGS", "base must be a branch name string");
       const gitee = c.gitee ?? createFixtureGiteeAdapter();
       const create = () => gitee.createPullRequest({
         title: String(a.title),
